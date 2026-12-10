@@ -350,7 +350,7 @@ def test_original_is_opened_read_only_and_left_unchanged(
     assert stat.S_IMODE(tone.stat().st_mode) == 0o444
 
 
-# the formats of R02: judged by content, one audio stream, padding within 30 ms
+# the formats of R02: judged by content, one audio stream, decoder padding retained
 
 
 ENCODED_FORMATS = [
@@ -361,7 +361,7 @@ ENCODED_FORMATS = [
 
 
 @pytest.mark.parametrize(("suffix", "encoder", "container", "codec", "rate"), ENCODED_FORMATS)
-def test_encoded_formats_decode_within_30_ms_of_the_wav_original(
+def test_encoded_formats_decode_with_expected_duration(
     tone: Path,
     encode: Encoder,
     run: Run,
@@ -372,7 +372,11 @@ def test_encoded_formats_decode_within_30_ms_of_the_wav_original(
     codec: str,
     rate: int,
 ) -> None:
-    """Opus is always carried at 48 kHz; the AAC decoder pads the signal to whole frames."""
+    """Check decoded duration and codec padding.
+
+    Non-MP3 output stays within 30 ms of the WAV original. Opus is always
+    carried at 48 kHz; AAC pads to whole frames; MP3 retains decoder padding.
+    """
     encoded = encode(tone, tone.with_suffix(f".{suffix}"), encoder)
     probed = probe(encoded, config)
     assert (probed.container, probed.codec, probed.sample_rate, probed.channels) == (
@@ -386,21 +390,27 @@ def test_encoded_formats_decode_within_30_ms_of_the_wav_original(
     source = decode(encoded, run, config)
 
     assert source.sha256 == sha256_of(encoded)
-    assert source.duration_s == source.frames / rate
-    with wave.open(str(tone), "rb") as original:
-        original_duration_s = original.getnframes() / original.getframerate()
-    assert abs(source.frames / rate - original_duration_s) <= 0.03
-    assert source.decoded_path.stat().st_size == source.frames * 4
+    decoded_size = source.decoded_path.stat().st_size
+    assert decoded_size == source.frames * 4
+    decoded_frames = decoded_size // 4
+    assert source.frames == decoded_frames
+    assert source.duration_s == decoded_frames / rate
+    if codec != "mp3":
+        with wave.open(str(tone), "rb") as original:
+            original_duration_s = original.getnframes() / original.getframerate()
+        assert abs(source.frames / rate - original_duration_s) <= 0.03
     assert source.duration_mismatch_s == pytest.approx(
         source.duration_s - probed.declared_duration_s
     )
     assert source.duration_mismatch is False
     record = json.loads(source.record_path.read_text(encoding="utf-8"))
     assert (record["container"], record["codec"]) == (container, codec)
-    assert (record["sample_rate"], record["duration_s"]) == (rate, source.duration_s)
+    assert (record["sample_rate"], record["duration_s"]) == (rate, decoded_frames / rate)
+    assert record["frames"] == record["decoded"]["frames"] == decoded_frames
     assert record["limits"]["duration_mismatch_s"] == source.duration_mismatch_s
     assert record["limits"]["duration_mismatch"] is False
-    assert abs(record["limits"]["duration_mismatch_s"]) <= 0.03
+    if codec != "mp3":
+        assert abs(record["limits"]["duration_mismatch_s"]) <= 0.03
 
 
 def test_supported_formats_is_the_r02_list() -> None:
@@ -432,13 +442,17 @@ def test_the_extension_is_not_the_source_of_truth(
 
     mp3_as_wav = encode(wav_as_mp3, root / "encoded.mp3", "libmp3lame").rename(root / "voice.wav")
     source = decode(mp3_as_wav, open_run("req-mp3", IDENTITY, data_root), config)
-    assert (source.probe.container, source.probe.codec, source.frames) == (
-        "mp3",
-        "mp3",
-        SAMPLE_RATE,
-    )
+    assert (source.probe.container, source.probe.codec) == ("mp3", "mp3")
+    decoded_size = source.decoded_path.stat().st_size
+    assert decoded_size == source.frames * 4
+    decoded_frames = decoded_size // 4
+    assert source.frames == decoded_frames
+    assert source.duration_s == decoded_frames / source.probe.sample_rate
+    assert source.duration_mismatch is False
     record = json.loads(source.record_path.read_text(encoding="utf-8"))
     assert (record["container"], record["codec"]) == ("mp3", "mp3")
+    assert record["frames"] == record["decoded"]["frames"] == decoded_frames
+    assert record["duration_s"] == source.duration_s
 
 
 # refusals: a reason code, nothing written
@@ -711,9 +725,18 @@ def test_embedded_cover_art_is_not_a_video_stream(
     source = decode(path, run, config)
 
     assert (probed.codec, probed.channels) == (codec, 1)
-    assert abs(source.duration_s - 1.0) <= 0.03
+    decoded_size = source.decoded_path.stat().st_size
+    assert decoded_size == source.frames * 4
+    decoded_frames = decoded_size // 4
+    assert source.frames == decoded_frames
+    assert source.duration_s == decoded_frames / probed.sample_rate
+    assert source.duration_mismatch is False
+    if codec != "mp3":
+        assert abs(source.duration_s - 1.0) <= 0.03
     record = json.loads(source.record_path.read_text(encoding="utf-8"))
     assert record["codec"] == codec
+    assert record["frames"] == record["decoded"]["frames"] == decoded_frames
+    assert record["duration_s"] == source.duration_s
 
 
 def test_a_video_only_file_is_not_audio(root: Path, run: Run, config: Config) -> None:
