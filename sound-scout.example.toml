@@ -35,14 +35,30 @@
 # Backend слухового анализа — один, выбирается после Gate 0 (R01). Пока только `none`.
 # backend = "none"
 
-# Модель ASR: уже установленная локальная модель из кэша Hugging Face (`~/.cache/huggingface/hub`
-# или `HF_HUB_CACHE`), только `local_files_only`. Загрузка новой модели или revision — отдельное
-# разрешение владельца (R09); `doctor` ничего не скачивает. `revision` — hex-коммит снапшота,
-# нужен, когда в кэше несколько снапшотов модели; по умолчанию не задан: берётся `refs/main` или
-# единственный снапшот. Значение ниже — иллюстрация формата, не умолчание.
+# ASR по умолчанию — faster-whisper: уже установленная локальная модель из кэша Hugging Face
+# (`~/.cache/huggingface/hub` или `HF_HUB_CACHE`), только `local_files_only`. Загрузка новой модели
+# или revision — отдельное разрешение владельца (R09); `doctor` ничего не скачивает. `revision` —
+# hex-коммит снапшота, нужен, когда в кэше несколько снапшотов; по умолчанию берётся `refs/main`
+# или единственный снапшот. Значение `revision` ниже — иллюстрация формата, не умолчание.
 # [asr]
+# engine = "faster-whisper"
 # model = "mobiuslabsgmbh/faster-whisper-large-v3-turbo"
 # revision = "0123456789abcdef0123456789abcdef01234567"
+
+# Русский GigaAM — только `v4_rnnt`, только уже установленные код, веса и изолированный runtime.
+# Его onnxruntime не заменяет onnxruntime Sound Scout. Все три пути обязательны и абсолютны;
+# `revision` для GigaAM не задаётся: receipt и cache identity содержат SHA-256 весов, Git revision
+# и хеш исходников. Процесс ограничен `worker_deadline_seconds` и `max_subprocess_memory_mib`;
+# на проверенной станции для загрузки модели потребовалось `max_subprocess_memory_mib = 4096`.
+# Вход длиннее 30 с обрабатывает `transcribe_longform`; для его сегментации используются интервалы
+# существующего Silero VAD, отдельная модель GigaAM VAD не загружается. Бинарные вероятности
+# этого VAD могут разделить непрерывную речь на границах сегментов; ограничение пишется в raw.
+## [asr]
+## engine = "gigaam"
+## model = "v4_rnnt"
+## gigaam_python = "/path/to/gigaam/.venv/bin/python"
+## gigaam_source = "/path/to/GigaAM"
+## gigaam_model_dir = "/path/to/gigaam-models"
 
 # Инженерные пределы версии (R02, R10, R11): вход, время обработки и ресурсы дочерних процессов.
 # `max_duration_seconds` задаёт и предел decoded samples: не больше

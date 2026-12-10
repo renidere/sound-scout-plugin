@@ -89,6 +89,17 @@ def test_timeout_kills_the_process_and_reports_it() -> None:
     assert 0.5 <= result.duration_seconds < 5
 
 
+def test_cancellation_kills_the_process_and_reports_it() -> None:
+    started = time.monotonic()
+
+    result = run(["sleep", "30"], timeout=30, max_output_bytes=ONE_MIB, cancelled=lambda: True)
+
+    assert result.cancelled is True
+    assert result.timed_out is False
+    assert result.returncode != 0
+    assert time.monotonic() - started < 5
+
+
 def test_timeout_leaves_no_sleep_process_and_no_group_behind() -> None:
     # `exec` makes the printed pid the pid of `sleep` itself, the leader of the new group.
     result = run(["sh", "-c", "echo $$; exec sleep 30"], timeout=0.5, max_output_bytes=ONE_MIB)

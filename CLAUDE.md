@@ -8,7 +8,8 @@
 отдельная задача.
 
 - **Стек:** Python 3.13, `uv` (pyproject + `uv.lock`), `ruff`, `pytest`; системный FFmpeg;
-  `faster-whisper` для ASR; `praat-parselmouth` для F0. Backend слухового анализа сейчас не
+  `faster-whisper` для ASR по умолчанию; опциональный русский GigaAM v4 RNN-T в изолированном
+  runtime; `praat-parselmouth` для F0. Backend слухового анализа сейчас не
   выбран (`backend = none`): Gemma 4 E4B-it (GGUF через llama.cpp, только локально; кандидат по
   решению владельца, `docs/spec/REQUIREMENTS.md` раздел 9) не прошла Gate 0 — вердикт NOT READY
   (`docs/decisions/0007-gate0-result.md`); замену владелец выбирал в
@@ -156,6 +157,7 @@
 | Канальный анализ: отчёт по каналам, вердикт, выбор рабочего моно и запись `channel_choice`; различное стерео усредняется с ограничением в `limitations` (решение — `docs/decisions/0008-distinct-stereo.md`) | `src/sound_scout/channels.py` |
 | Производная для ASR: рабочее моно → 16 кГц через ffmpeg, `work/mono16k.f32` и запись преобразования `work/mono16k.json` | `src/sound_scout/prepare.py` |
 | Локальный ASR: faster-whisper offline из кэша HF, `asr/raw.json` и `asr/model-receipt.json`, правило `suspect_hallucination` и выбор доверенного текста `trusted_segments` / `suspect_segments` (решение — `docs/decisions/0005-asr-silence-hallucination.md`), сигнал `no_vad_speech` (под сегментом меньше `MIN_VAD_SPEECH_S` речи Silero VAD; интервалы — `speech_spans` в `asr/raw.json`), без VAD этап `asr` — `unavailable` с `VAD_UNAVAILABLE_REASON` (решение — `docs/decisions/0021-asr-vad-hallucination.md`), `transcript/corrected.json`, smoke-receipt `asr` | `src/sound_scout/asr.py` |
+| Опциональный русский ASR GigaAM v4 RNN-T (`asr.engine = "gigaam"`): изолированный offline runtime, RAW/E2E и слова с исходными таймкодами, longform длиннее 30 с, identity кода, модели и среды, отдельный smoke-receipt; ограничение бинарного VAD longform записывается в raw | `src/sound_scout/gigaam.py`, `src/sound_scout/gigaam_worker.py` (тесты — `tests/test_gigaam.py`) |
 | Клипы по исходным offsets: `clips/<id>.wav` + `clips/<id>.json` из `work/decoded.f32` без усиления, усиленная копия для прослушивания `listen/<id>.wav` с записанным `gain_db`, записи `artifacts[]` для контракта результата, `load` клипа и его PCM-payload `pcm_f32le` | `src/sound_scout/clips.py` |
 | Адаптер audio backend: протокол `AudioBackend`, окна по лимиту backend `windows` и обход окон `cover` (перекрытие 2 с, сбой вызова останавливает обход), проверка audio payload, `review/<clip>/provenance.json`, валидатор ответа модели, payload из клипа `clip_from_cut` | `src/sound_scout/review.py` (упакованная копия промпта — `src/sound_scout/AUDIO_REVIEW_PROMPT.md`) |
 | Находки на шкале исходника: `build` (исходы review через `clips/<id>.json` → `findings`, `unlocalized`, неуверенные исправления, `artifacts`, `coverage.reviewed`; слияние дублей на перекрытиях окон и пометка `window_boundary`) и `validate` (правила контракта плюс проверка файлов-доказательств run) | `src/sound_scout/findings.py` |

@@ -7,7 +7,7 @@
 конкретной станции сюда не пишутся; ниже — пути по умолчанию относительно домашнего каталога
 оператора.
 
-Обновлено: 2026-11-28.
+Обновлено: 2026-12-10.
 
 ## 1. Python-пакеты
 
@@ -680,3 +680,39 @@ CC BY-NC 4.0, поле Zenodo — CC BY 4.0; принята более стро�
 Список 80 монолингвальных записей таблицы (строки имён по порядку) — SHA-256
 `2289dd65704362d325dcca36125fed9486ce7a19313f0e53c609cdfc5a436b3c`. SHA-256 каждого файла EXB и
 meta пишется в `survey/*.json` и `prepare.json` вне git.
+
+## 9. Изолированный runtime GigaAM v4 RNN-T (#219)
+
+Русский ASR `gigaam` использует уже установленные файлы, разрешённые владельцем 2026-12-10. Новых
+загрузок нет. Исходники — https://github.com/salute-developers/GigaAM/, пакет `gigaam` 1.0.0,
+Git revision `323ca6982c2238f9a7dd728e769dce09e1bcb908`, лицензия MIT (`LICENSE`, SHA-256
+`d02ed0afc408cb4ed5eb34b233096ad8c3db8b6751cd9385276a6725dbf92925`). Модель `v4_rnnt`
+имеет контрольную ревизию по SHA-256 checkpoint ниже; оператор задаёт каталоги в `sound-scout.toml`.
+Код и модель работают только на CPU, без streaming, SSL и emotion recognition.
+
+| Файл | Байт | SHA-256 | Лицензия |
+|---|---:|---|---|
+| `v4_rnnt.ckpt` | 486368170 | `3b44d3f09af3619e5a36efa86debc2807158e077457d41f683b9155ca7bd5f19` | MIT |
+| `v4_rnnt_raw_tokenizer.model` | 15374 | `dcbe2598d1b374065091832970593a06065d498a43fbb1787de73e180d0556bc` | MIT |
+| `v4_rnnt_e2e_tokenizer.model` | 14686 | `f547bcb38e071694ef1ddb25d9d40c86b4ab88cd0b16ab9fd52f27dd52c48e39` | MIT |
+
+Отдельный interpreter — Python 3.13.17. SHA-256 исполняемого файла и установленных артефактов
+каждого пакета, их размеры и версии закреплены в `docs/gigaam-runtime-lock.json`. Это пины
+установленного набора, не хеши wheel: для каждого distribution файлы сортируются по относительному
+пути, затем SHA-256 считается над длиной и значением пути и SHA-256 содержимого каждого обычного
+файла. В частности, `onnxruntime` 1.23.2 не заменяет `onnxruntime` 1.32.0 основного Sound Scout:
+процессы изолированы.
+
+| Пакет | Версия | Лицензия |
+|---|---|---|
+| `gigaam` | 1.0.0 | MIT |
+| `torch` | 2.15.0+cpu | Apache-2.0, Apache-2.0 WITH LLVM-exception, BSD-2-Clause, BSD-3-Clause, BSL-1.0, ISC, MIT, Zlib |
+| `torchaudio` | 2.11.1+cpu | BSD-2-Clause |
+| `numpy` | 2.5.5 | BSD-3-Clause, 0BSD, MIT, Zlib, CC0-1.0 |
+| `onnx` | 1.19.1 | Apache-2.0 |
+| `onnxruntime` | 1.23.2 | MIT |
+| `soundfile` | 0.14.0 | BSD-3-Clause |
+| `sentencepiece` | 0.2.3 | Apache-2.0 |
+| `hydra-core` | 1.3.8 | MIT |
+| `omegaconf` | 2.3.1 | BSD-3-Clause |
+| `tqdm` | 4.70.1 | MPL-2.0 и MIT |

@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from sound_scout import guard
+from sound_scout import gigaam, guard
 from sound_scout.config import root_denied_name
 
 WavFactory = Callable[..., Path]
@@ -76,6 +76,7 @@ def reset_process_globals() -> Iterator[None]:
     handlers, temp_dir, cwd = signal_handlers(), tempfile.tempdir, os.getcwd()
     yield
     guard.reset_for_tests()
+    gigaam._clear_probe_cache()
     for name, value in env.items():
         if value is None:
             os.environ.pop(name, None)

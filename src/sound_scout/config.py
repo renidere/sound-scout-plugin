@@ -21,6 +21,8 @@ CONFIG_FILE_NAME = "sound-scout.toml"
 EXAMPLE_FILE_NAME = "sound-scout.example.toml"
 CONFIG_PATH_ENV = "SOUND_SCOUT_CONFIG"
 KNOWN_BACKENDS = ("none",)
+KNOWN_ASR_ENGINES = ("faster-whisper", "gigaam")
+GIGAAM_MODEL = "v4_rnnt"
 # Самое большее число каналов, которое версия обрабатывает (R02): `channels` работает
 # с одним или двумя; `budgets.max_channels` не может поднять этот предел. Константа здесь,
 # а не в `channels`, потому что `channels` импортирует `ingest`, а тот — `config`.
@@ -66,7 +68,8 @@ class Budgets:
     `max_duration_seconds` also bounds the decoded samples: `decoded_samples_limit` is this
     many seconds at the stream's sample rate and channel count. `max_subprocess_seconds` and
     `max_subprocess_memory_mib` bound one decoder child process (`proc.run`: wall time and
-    `RLIMIT_AS`), `worker_deadline_seconds` the whole analysis worker.
+    `RLIMIT_AS`), `worker_deadline_seconds` the whole analysis worker. GigaAM inference uses the
+    worker deadline and subprocess memory limit; its identity probe uses the subprocess limits.
     """
 
     max_duration_seconds: int = 180
@@ -111,16 +114,19 @@ class Network:
 
 @dataclass(frozen=True)
 class Asr:
-    """The ASR model as `owner/name` on the Hugging Face hub and, optionally, its snapshot.
+    """The operator-selected local ASR engine and its installed model and runtime.
 
-    Only an already installed local snapshot is used (`local_files_only`); the default is
-    the model installed on the owner's workstation. A new model or revision is a download
-    and needs the owner's permission (R09). `revision` picks the snapshot when the local
-    cache holds several.
+    The default is faster-whisper from the local Hugging Face cache. `gigaam` supports only
+    Russian `v4_rnnt` and requires absolute paths to its isolated interpreter, source checkout
+    and model directory. Those paths are configuration, never CLI or MCP arguments (R12).
     """
 
     model: str = "mobiuslabsgmbh/faster-whisper-large-v3-turbo"
     revision: str | None = None
+    engine: str = "faster-whisper"
+    gigaam_python: str | None = None
+    gigaam_source: str | None = None
+    gigaam_model_dir: str | None = None
 
 
 @dataclass(frozen=True)
@@ -289,20 +295,42 @@ def _network(value: object) -> Network:
 def _asr(value: object) -> Asr:
     table = _table(value, "asr")
     _reject_unknown(table, {field.name for field in fields(Asr)}, prefix="asr")
-    asr = Asr()
-    if "model" in table:
-        model = table["model"]
-        if not isinstance(model, str) or not MODEL_ID.fullmatch(model):
-            raise ConfigError(f"asr.model: expected a model id like owner/name, got {model!r}")
-        asr = Asr(model=model, revision=asr.revision)
-    if "revision" in table:
-        revision = table["revision"]
-        if not isinstance(revision, str) or not MODEL_REVISION.fullmatch(revision):
-            raise ConfigError(
-                f"asr.revision: expected a hex commit of 7 to 40 characters, got {revision!r}"
-            )
-        asr = Asr(model=asr.model, revision=revision)
-    return asr
+    engine = table.get("engine", Asr().engine)
+    if not isinstance(engine, str) or engine not in KNOWN_ASR_ENGINES:
+        raise ConfigError(f"asr.engine: expected one of {list(KNOWN_ASR_ENGINES)}, got {engine!r}")
+    paths = {
+        name: _absolute_path(table[name], f"asr.{name}") if name in table else None
+        for name in ("gigaam_python", "gigaam_source", "gigaam_model_dir")
+    }
+    if engine == "gigaam":
+        model = table.get("model")
+        if model != GIGAAM_MODEL:
+            raise ConfigError(f"asr.model: expected {GIGAAM_MODEL!r} for GigaAM, got {model!r}")
+        if "revision" in table:
+            raise ConfigError("asr.revision: not supported for GigaAM; content hashes are used")
+        missing = [f"asr.{name}" for name, path in paths.items() if path is None]
+        if missing:
+            raise ConfigError(f"GigaAM requires {', '.join(missing)}")
+        return Asr(model=GIGAAM_MODEL, engine=engine, **paths)
+    if any(path is not None for path in paths.values()):
+        raise ConfigError("asr.gigaam_* fields require asr.engine = 'gigaam'")
+    model = table.get("model", Asr().model)
+    if not isinstance(model, str) or not MODEL_ID.fullmatch(model):
+        raise ConfigError(f"asr.model: expected a model id like owner/name, got {model!r}")
+    revision = table.get("revision")
+    if revision is not None and (
+        not isinstance(revision, str) or not MODEL_REVISION.fullmatch(revision)
+    ):
+        raise ConfigError(
+            f"asr.revision: expected a hex commit of 7 to 40 characters, got {revision!r}"
+        )
+    return Asr(model=model, revision=revision, engine=engine)
+
+
+def _absolute_path(value: object, field: str) -> str:
+    if not isinstance(value, str) or not Path(value).is_absolute():
+        raise ConfigError(f"{field}: expected an absolute path, got {value!r}")
+    return value
 
 
 def _backend(value: object) -> str:

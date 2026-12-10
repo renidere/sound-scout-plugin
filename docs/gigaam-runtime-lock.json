@@ -1,0 +1,77 @@
+{
+  "format": "sound-scout-installed-runtime-v1",
+  "hash_rule": "SHA-256 of each regular distribution file path and file SHA-256, in sorted path order",
+  "interpreter": {
+    "python": "3.13.17",
+    "sha256": "06176065174ea24f24d109e55a374022ef5c4390234516c683d4726431be027d",
+    "bytes": 31624264
+  },
+  "packages": [
+    {
+      "name": "gigaam",
+      "version": "1.0.0",
+      "sha256": "dade2650283177f65b8afdab338158f1fb6eb1bf6e46185d9c5567b84b2c51f3",
+      "bytes": 18080
+    },
+    {
+      "name": "torch",
+      "version": "2.15.0+cpu",
+      "sha256": "cfa81bc1a735784d3198751f05776422554c05954d6042a54f3d4ceab96772be",
+      "bytes": 752615615
+    },
+    {
+      "name": "torchaudio",
+      "version": "2.11.1+cpu",
+      "sha256": "6efeb0bf7caa47b833b48b9feb7d6ff12745b0b31b5d0fb73ff9aeb3a0e69a6f",
+      "bytes": 1307557
+    },
+    {
+      "name": "numpy",
+      "version": "2.5.5",
+      "sha256": "385f11609713f8dc289b6c31bf4ddd0768821b6985f1db4bdaef5f76c446b255",
+      "bytes": 52765426
+    },
+    {
+      "name": "onnx",
+      "version": "1.19.1",
+      "sha256": "6cc644fd51e995af1415702f516a2c2d5201ba14fd284533ebd3abffde172f81",
+      "bytes": 34245117
+    },
+    {
+      "name": "onnxruntime",
+      "version": "1.23.2",
+      "sha256": "d20db6cd9712e3a6a1325a5e22ec8bfa402c86df6becc8f8dea423cfa19b5741",
+      "bytes": 49607161
+    },
+    {
+      "name": "soundfile",
+      "version": "0.14.0",
+      "sha256": "c66daa92322245b1eba4dbc13304142925d0ee13d08097b320b0cc01651f4a44",
+      "bytes": 3762478
+    },
+    {
+      "name": "sentencepiece",
+      "version": "0.2.3",
+      "sha256": "5a9d962c6d738b276b0051e384bc9c5719121bbeffa4e5a66bc3ca810fe80863",
+      "bytes": 5548851
+    },
+    {
+      "name": "hydra-core",
+      "version": "1.3.8",
+      "sha256": "343099493005e934553b13da1dd2b9641d345509d975866996b76fa5c40545e5",
+      "bytes": 567541
+    },
+    {
+      "name": "omegaconf",
+      "version": "2.3.1",
+      "sha256": "3c12d2584ed114919de2334d5b226c24579b1cc91f01b71ee646f42dff543b82",
+      "bytes": 351062
+    },
+    {
+      "name": "tqdm",
+      "version": "4.70.1",
+      "sha256": "4796da9ca69df58c8ea037adf147a075f35c812c922b37e113a2ea5bb35d7e9b",
+      "bytes": 234058
+    }
+  ]
+}

@@ -166,6 +166,13 @@ def test_presence_without_receipt_is_unvalidated_not_ready(env: FakeEnv) -> None
     assert result["acoustics"]["fingerprint"]["vad"] == {"asset": "silero_vad_v6.onnx", "size": 4}
 
 
+def test_faster_whisper_receipt_keeps_its_original_config_fingerprint(env: FakeEnv) -> None:
+    original = {"model": env.config.asr.model, "revision": env.config.asr.revision}
+
+    assert doctor.component_config(env.config, "asr") == original
+    assert doctor.fingerprint("asr", env.config)["config_hash"] == doctor.config_hash(original)
+
+
 def test_real_presence_without_receipt_is_unvalidated_not_ready(tmp_path: Path) -> None:
     """No fakes: whatever is really installed on this machine stays `unvalidated` without a
     receipt. CI installs ffmpeg, so the decoder is present there and here."""

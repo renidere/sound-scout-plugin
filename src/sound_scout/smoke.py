@@ -17,8 +17,8 @@ existing receipt untouched.
 named by `SOUND_SCOUT_DEV_AUDIO` with the configured, already cached model (offline, never a
 download), through the same `ingest.decode` → `channels` → `prepare.mono16k` path and input
 policy (allowed roots, input size, duration and channel limits, ffmpeg budgets) as `analyze`,
-but in this process: unlike `analyze` it has no worker, so `budgets.worker_deadline_seconds`
-does not bound it. It hands the transcription to `asr.write_smoke_receipt`, which refuses a
+but in this process: unlike `analyze` it has no worker. The faster-whisper call is not bounded by
+`worker_deadline_seconds`; the GigaAM subprocess is. The receipt writer refuses a
 stage that did not complete, a transcript without words or flagged as a hallucination and a
 substituted model. The receipt describes the input as
 "development recording" and its duration: no transcript text, no path. Because it reads a
@@ -47,7 +47,7 @@ import numpy as np
 from parselmouth.praat import call
 
 from sound_scout import asr as asr_stage
-from sound_scout import channels, doctor, ingest, paths, prepare, runs
+from sound_scout import channels, doctor, gigaam, ingest, paths, prepare, runs
 from sound_scout.acoustics import VAD_END_LAG_WINDOWS, VAD_WINDOW_MS, measure
 from sound_scout.config import Config
 
@@ -268,7 +268,10 @@ def asr(config: Config) -> Path:
             audio = channels.load(source)
             mono, _ = channels.choose_mono(audio, channels.report(audio))
             mono16k = prepare.mono16k(mono, source.probe.sample_rate, run, config).samples
-            transcription = asr_stage.transcribe(mono16k, run, config)
+            if config.asr.engine == gigaam.ENGINE:
+                transcription = gigaam.transcribe(mono16k, run, config)
+            else:
+                transcription = asr_stage.transcribe(mono16k, run, config)
         except paths.PathDenied as error:
             raise SmokeFailed("asr", f"recording refused: {error.reason}") from None
         except (
@@ -286,6 +289,13 @@ def asr(config: Config) -> Path:
     if transcription.status != "completed":
         raise SmokeFailed("asr", f"asr stage is {transcription.status}: {transcription.reason}")
     try:
+        if config.asr.engine == gigaam.ENGINE:
+            return gigaam.write_smoke_receipt(
+                transcription,
+                config,
+                "sound_scout.smoke.asr",
+                recording_label(source.duration_s),
+            )
         return asr_stage.write_smoke_receipt(
             transcription,
             config,

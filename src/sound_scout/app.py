@@ -87,6 +87,7 @@ from sound_scout import (
     comparison,
     doctor,
     findings,
+    gigaam,
     guard,
     ingest,
     paths,
@@ -260,13 +261,15 @@ def analyze(
     request_id = runs.new_run_id() if request.request_id is None else request.request_id
     _check_request_id(request_id)
     request = dataclasses.replace(request, request_id=request_id, layers=layers)
+    deadline = time.monotonic() + config.budgets.worker_deadline_seconds
     with _analysis_lock(config.data_root):
         preflight = _Preflight(
             probe=ingest.probe(request.path, config),
             audio_sha256=ingest.input_sha256(request.path, config),
             description=None if backend is None else backend.describe(),
         )
-        run = runs.open_run(request_id, _identity(request, config, preflight), config.data_root)
+        identity = _identity(request, config, preflight, deadline=deadline, cancel=cancel)
+        run = runs.open_run(request_id, identity, config.data_root)
         if run.reused:
             result = json.loads((run.path / report.RESULT_FILE_NAME).read_text(encoding="utf-8"))
             return Analysis(result, run, True)
@@ -276,7 +279,9 @@ def analyze(
                 "it is not run again, use a new request_id"
             )
         try:
-            interruption = _execute(request, config, run, backend, preflight.audio_sha256, cancel)
+            interruption = _execute(
+                request, config, run, backend, preflight.audio_sha256, cancel, deadline
+            )
         except CodeChanged:
             runs.discard_run(run)
             raise
@@ -334,9 +339,19 @@ def _analysis_lock(data_root: Path) -> Iterator[None]:
         os.close(fd)
 
 
-def _identity(request: AnalyzeRequest, config: Config, preflight: _Preflight) -> dict:
+def _identity(
+    request: AnalyzeRequest,
+    config: Config,
+    preflight: _Preflight,
+    *,
+    deadline: float | None = None,
+    cancel: CancelToken | None = None,
+) -> dict:
     description = preflight.description
-    snapshot, missing = doctor.snapshot(config.asr.model, config.asr.revision)
+    if config.asr.engine == gigaam.ENGINE and "content" not in request.layers:
+        asr_identity = {"engine": gigaam.ENGINE, "model": gigaam.MODEL_NAME}
+    else:
+        asr_identity = _asr_identity(config, deadline=deadline, cancel=cancel)
     if description is None:
         backend = "none"
     else:
@@ -347,14 +362,7 @@ def _identity(request: AnalyzeRequest, config: Config, preflight: _Preflight) ->
         }
     return {
         "audio": preflight.audio_sha256,
-        "model": {
-            "asr": {
-                "model": config.asr.model,
-                "revision": config.asr.revision,
-                "resolved_revision": None if missing else snapshot["revision"],
-            },
-            "backend": backend,
-        },
+        "model": {"asr": asr_identity, "backend": backend},
         "preprocessing": {
             "channels": channels.TRANSFORMATION_NAME,
             "resample": prepare.RESAMPLER_SETTINGS,
@@ -373,6 +381,27 @@ def _identity(request: AnalyzeRequest, config: Config, preflight: _Preflight) ->
     }
 
 
+def _asr_identity(
+    config: Config,
+    *,
+    deadline: float | None = None,
+    cancel: CancelToken | None = None,
+) -> dict[str, object]:
+    if config.asr.engine == gigaam.ENGINE:
+        identity, _ = gigaam.probe(
+            config,
+            deadline=deadline,
+            cancelled=None if cancel is None else lambda: cancel.cancelled,
+        )
+        return {"engine": gigaam.ENGINE, **identity}
+    snapshot, missing = doctor.snapshot(config.asr.model, config.asr.revision)
+    return {
+        "model": config.asr.model,
+        "revision": config.asr.revision,
+        "resolved_revision": None if missing else snapshot["revision"],
+    }
+
+
 def _backend_name(description: review.BackendDescription) -> dict:
     return {"name": description.name, "model": description.model, "revision": description.revision}
 
@@ -387,12 +416,14 @@ def _execute(
     backend: review.AudioBackend | None,
     audio_sha256: str,
     cancel: CancelToken | None,
+    deadline: float,
 ) -> _Interruption | None:
     """Run the worker to its end, the deadline or the cancel; None when it finished cleanly."""
     if cancel is not None and cancel.cancelled:
         return _Interruption(CANCELLED, CANCELLED_REASON)
     deadline_seconds = config.budgets.worker_deadline_seconds
-    deadline = time.monotonic() + deadline_seconds
+    if time.monotonic() >= deadline:
+        return _Interruption(DEADLINE_EXCEEDED, f"прерван: deadline {deadline_seconds} с")
     process = _start_worker(request, config, run, backend, audio_sha256)
     try:
         while process.exitcode is None:
@@ -674,7 +705,10 @@ def _asr_stage(prepared: _Prepared, run: runs.Run, config: Config) -> dict:
     assert prepared.mono16k is not None
     try:
         with stage.step("transcribe"):
-            transcription = asr.transcribe(prepared.mono16k.samples, run, config)
+            if config.asr.engine == gigaam.ENGINE:
+                transcription = gigaam.transcribe(prepared.mono16k.samples, run, config)
+            else:
+                transcription = asr.transcribe(prepared.mono16k.samples, run, config)
     except Exception as error:
         return stage.failed(error)
     if transcription.status == "completed":

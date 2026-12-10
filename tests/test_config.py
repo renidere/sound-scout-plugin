@@ -206,6 +206,46 @@ def test_asr_model_alone_leaves_revision_unset(write_config, minimal_toml: str) 
     assert load().asr == Asr(model="owner/model.v2-ru", revision=None)
 
 
+def test_gigaam_selects_only_v4_rnnt_with_operator_paths(write_config, minimal_toml: str) -> None:
+    write_config(
+        minimal_toml
+        + '[asr]\nengine = "gigaam"\nmodel = "v4_rnnt"\n'
+        + 'gigaam_python = "/opt/gigaam/bin/python"\n'
+        + 'gigaam_source = "/opt/GigaAM"\n'
+        + 'gigaam_model_dir = "/opt/gigaam-models"\n'
+    )
+
+    assert load().asr == Asr(
+        model="v4_rnnt",
+        engine="gigaam",
+        gigaam_python="/opt/gigaam/bin/python",
+        gigaam_source="/opt/GigaAM",
+        gigaam_model_dir="/opt/gigaam-models",
+    )
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        ('[asr]\nengine = "whisper"\n', "asr.engine: expected one of"),
+        ('[asr]\nengine = "gigaam"\nmodel = "v3_rnnt"\n', "expected 'v4_rnnt'"),
+        ('[asr]\nengine = "gigaam"\nmodel = "v4_rnnt"\n', "GigaAM requires asr.gigaam_python"),
+        (
+            '[asr]\nengine = "gigaam"\nmodel = "v4_rnnt"\nrevision = "0123456"\n',
+            "asr.revision: not supported for GigaAM",
+        ),
+        ('[asr]\ngigaam_python = "relative/python"\n', "asr.gigaam_python: expected an absolute"),
+        ('[asr]\ngigaam_python = "/opt/python"\n', "require asr.engine = 'gigaam'"),
+    ],
+)
+def test_invalid_asr_engine_or_gigaam_configuration_is_clear(
+    write_config, minimal_toml: str, extra: str, message: str
+) -> None:
+    write_config(minimal_toml + extra)
+    with pytest.raises(ConfigError, match=message):
+        load()
+
+
 def test_missing_file_names_example_and_env(write_config) -> None:
     with pytest.raises(ConfigError) as error:
         load()
@@ -596,7 +636,13 @@ def test_example_config_documents_every_field() -> None:
     for field in dataclasses.fields(Config):
         assert re.search(rf"^\[?{field.name}\b", text, re.MULTILINE), field.name
     sections = (("budgets", Budgets), ("network", Network), ("asr", Asr), ("jobs", Jobs))
+    example = EXAMPLE_PATH.read_text(encoding="utf-8")
     for section, dataclass_type in sections:
         body = text.split(f"[{section}]", 1)[1]
         for field in dataclasses.fields(dataclass_type):
-            assert re.search(rf"^{field.name} = ", body, re.MULTILINE), f"{section}.{field.name}"
+            if field.name.startswith("gigaam_"):
+                assert re.search(rf"^## {field.name} = ", example, re.MULTILINE)
+            else:
+                assert re.search(rf"^{field.name} = ", body, re.MULTILINE), (
+                    f"{section}.{field.name}"
+                )

@@ -59,8 +59,9 @@ Windows Desktop. Приёмка — `docs/acceptance/A01-A14.md`.
 
 ## Зависимости
 
-Python 3.13 и `uv`, системный FFmpeg, `faster-whisper` (ASR), `onnxruntime` (Silero VAD),
-`praat-parselmouth` (F0), `mcp`. Версии, лицензии и SHA-256 — `docs/dependencies.md`.
+Python 3.13 и `uv`, системный FFmpeg, `faster-whisper` (ASR по умолчанию), `onnxruntime`
+(Silero VAD), `praat-parselmouth` (F0), `mcp`. Опциональный русский ASR GigaAM v4 RNN-T работает
+в отдельном установленном runtime. Версии, лицензии и SHA-256 — `docs/dependencies.md`.
 
 ## Модели на стенде
 
@@ -68,7 +69,8 @@ Python 3.13 и `uv`, системный FFmpeg, `faster-whisper` (ASR), `onnxrun
 
 | Роль | Модель |
 |---|---|
-| ASR | `mobiuslabsgmbh/faster-whisper-large-v3-turbo` @ `0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf`, int8 |
+| ASR по умолчанию | `mobiuslabsgmbh/faster-whisper-large-v3-turbo` @ `0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf`, int8 |
+| ASR по `asr.engine = "gigaam"` | GigaAM `v4_rnnt`, изолированный CPU runtime, пины в `docs/dependencies.md` §9 |
 | VAD | Silero VAD из `faster-whisper` |
 | Audio backend | нет (`backend = none`) |
 
@@ -158,13 +160,15 @@ uv run sound-scout doctor
 `smoke asr` запускается только по имени: синтетический сигнал не доказывает, что ASR слышит речь,
 поэтому команда читает development-запись с речью из `SOUND_SCOUT_DEV_AUDIO` (путь внутри
 `allowed_roots`, как у `analyze`) и распознаёт её настоящей моделью из конфигурации — только уже
-установленной в локальном кэше Hugging Face, offline (`local_files_only`), без загрузки. Запись
-проходит тот же путь, что в `analyze` (FFmpeg, выбор канала, 16 кГц, лимиты размера,
-длительности и числа каналов, бюджеты FFmpeg), но в самом процессе команды, без worker'а:
-`budgets.worker_deadline_seconds` на неё не действует. Сырой транскрипт пишется во временный `<data_root>/.smoke-*` и удаляется вместе с ним. Receipt
-`receipts/asr.json` пишет `asr.write_smoke_receipt` через `doctor.write_receipt` и только для
-завершённого распознавания настоящей `WhisperModel` хотя бы с одним словом и без пометки
-`suspect_hallucination`; в нём счётчики, вероятности, время и `input` вида
+установленной faster-whisper из локального кэша Hugging Face или GigaAM из настроенного runtime,
+offline и без загрузки. Запись проходит тот же путь, что в `analyze` (FFmpeg, выбор канала, 16 кГц,
+лимиты размера, длительности и числа каналов, бюджеты FFmpeg), но в самом процессе команды, без
+worker'а анализа. Для GigaAM его собственный subprocess ограничен `worker_deadline_seconds` и
+`max_subprocess_memory_mib`. Сырой транскрипт пишется во временный `<data_root>/.smoke-*` и
+удаляется вместе с ним. Receipt `receipts/asr.json` пишут `asr.write_smoke_receipt` или
+`gigaam.write_smoke_receipt` через `doctor.write_receipt` только для завершённого распознавания настоящей `WhisperModel` или
+`GigaAMDualASR` хотя бы с одним словом и без пометки `suspect_hallucination`; в нём идентичность
+кода, модели и среды, счётчики и время, у faster-whisper также вероятности, а `input` имеет вид
 `"development recording, 10.6 s"` — ни текста транскрипта, ни путей. Отказ — переменная не
 задана, модели нет, запись вне `allowed_roots`, в записи нет речи, receipt отклонён — печатает
 `asr: failed: <причина>`, даёт код 1 и не трогает прежний receipt. `doctor` в обоих случаях только
@@ -265,7 +269,9 @@ run-каталога и трассировку. Stdout содержит толь
   остаются на исходной шкале; измерения по производной не делаются. Повторный вызов для того же
   run возвращает уже записанную производную.
 - `asr/raw.json` и `asr/model-receipt.json` — сырой транскрипт и запись о модели;
-  `transcript/corrected.json` — исправления отдельным слоем (см. ниже).
+  `transcript/corrected.json` — исправления отдельным слоем (см. ниже). У GigaAM `outputs.raw` и
+  `outputs.e2e` хранят оба текста и слова с таймкодами; прежние `segments` и `text` представляют
+  E2E для существующих потребителей. Поля вероятностей и logprobs Whisper не создаются.
 
 Доверие к тексту ASR решает правило `suspect_hallucination`, а не вероятности слов: на цифровой
 тишине модель отвечает уверенной выдуманной фразой. Доверенные и помеченные сегменты выбирает одна

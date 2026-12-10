@@ -7,19 +7,21 @@ smoke-receipt saved by the component's own smoke test (in its own task) matches 
 fingerprint. The fingerprint is the versions, the model snapshot, a hash of the component's
 configuration section, the platform and the package version; any change makes the receipt stale.
 
-Presence is established cheaply and read-only: `shutil.which` plus `ffmpeg -version` /
-`ffprobe -version` through the bounded `proc.run` (the only two child processes of `doctor`),
-`importlib.metadata.version` without importing the heavy packages, and `stat` of the snapshot
-files in the local Hugging Face cache. `audio_review` is `permission_required` while no backend
+Presence is established read-only: `shutil.which` plus `ffmpeg -version` / `ffprobe -version`
+through bounded `proc.run` children, `importlib.metadata.version` without importing the heavy
+packages, and `stat` of the snapshot files in the local Hugging Face cache. A configured GigaAM
+engine adds one bounded interpreter identity child and SHA-256 reads of its source and model
+files. `audio_review` is `permission_required` while no backend
 is selected (Gate 0); missing weights are `unavailable`, because downloading them needs the
 owner's permission (R09). No absolute path appears in a fingerprint: it goes into the receipt
 and into the report.
 
 `read_receipt` / `write_receipt` fix the receipt format, `<data_root>/receipts/<component>.json`
 (mode 0600 in a 0700 directory). `write_receipt` is the only writer and `report` never calls
-it; a receipt with a test double, an absolute path or a hand-edited fingerprint is refused or
-read as invalid. The network guard is installed by the process entry point (CLI, MCP), not here:
-`report` only tells whether it is active.
+it; ASR smoke uses the separate `asr.write_smoke_receipt` and `gigaam.write_smoke_receipt`
+adapters for its selected engine. A receipt with a test double, an absolute path or a hand-edited
+fingerprint is refused or read as invalid. The network guard is installed by the process entry
+point (CLI, MCP), not here: `report` only tells whether it is active.
 
 `code_fingerprint` is the SHA-256 of the installed `sound_scout` package on disk: the jobs runner
 (#139) and `app.analyze` with its worker (#141) compare it to tell code a process loaded from
@@ -41,7 +43,7 @@ from importlib.metadata import PackageNotFoundError, version
 from importlib.util import find_spec
 from pathlib import Path
 
-from sound_scout import __version__, guard, paths, proc
+from sound_scout import __version__, gigaam, guard, paths, proc
 from sound_scout.config import MIB, Config
 
 COMPONENTS = ("decoder", "asr", "acoustics", "audio_review")
@@ -137,6 +139,8 @@ def component_config(config: Config, component: str) -> dict[str, object]:
         case "decoder":
             return asdict(config.budgets)
         case "asr":
+            if config.asr.engine == "faster-whisper":
+                return {"model": config.asr.model, "revision": config.asr.revision}
             return asdict(config.asr)
         case "acoustics":
             return {}
@@ -362,9 +366,18 @@ def _tool_version(executable: str, tool: str, config: Config) -> tuple[str | Non
 
 def _probe_asr(config: Config) -> tuple[dict[str, object], str | None]:
     versions, reason = distribution_versions("asr")
-    model, model_reason = snapshot(config.asr.model, config.asr.revision)
     # the suspect_hallucination rule checks the text against the Silero VAD (decision 0021)
     vad, vad_reason = _vad_asset()
+    if config.asr.engine == gigaam.ENGINE:
+        identity, model_reason = gigaam.probe(config)
+        fields = {
+            "engine": gigaam.ENGINE,
+            "versions": versions,
+            **identity,
+            "vad": vad,
+        }
+        return fields, reason or model_reason or vad_reason
+    model, model_reason = snapshot(config.asr.model, config.asr.revision)
     return {"versions": versions, "model": model, "vad": vad}, reason or model_reason or vad_reason
 
 

@@ -82,7 +82,7 @@ def config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Config:
 def make_attempt(config: Config, monkeypatch: pytest.MonkeyPatch):
     """Analyse one synthesized recording in process; returns its `run_id`."""
 
-    def execute_in_process(request, config, run, backend, audio_sha256, cancel):
+    def execute_in_process(request, config, run, backend, audio_sha256, cancel, deadline):
         app._run_stages(request, config, run, backend, audio_sha256)
         return None
 

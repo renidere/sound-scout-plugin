@@ -50,6 +50,7 @@ class RunResult:
     timed_out: bool
     truncated: bool
     duration_seconds: float
+    cancelled: bool = False
 
 
 def run(
@@ -58,13 +59,15 @@ def run(
     timeout: float,
     max_output_bytes: int,
     memory_bytes: int | None = None,
+    cancelled: Callable[[], bool] | None = None,
 ) -> RunResult:
     """Run `argv` without a shell and return its bounded outcome.
 
     On timeout the child's whole process group is killed with SIGKILL and `timed_out` is set;
     the output collected until then is returned. `truncated` is set when either stream
     exceeded `max_output_bytes`; the excess is drained and dropped. `memory_bytes` sets
-    `RLIMIT_AS` for the child on Linux and is ignored elsewhere.
+    `RLIMIT_AS` for the child on Linux and is ignored elsewhere. When `cancelled` becomes true,
+    the child group is killed in the same way and the result has `cancelled` set.
     """
     argv = _checked_argv(argv)
     if timeout <= 0:
@@ -85,13 +88,25 @@ def run(
     assert child.stdout is not None and child.stderr is not None
     output = _Output(child.stdout, child.stderr, max_output_bytes)
     timed_out = False
+    cancel_requested = False
     try:
         try:
-            if not output.read_until(started + timeout):
+            completed = (
+                output.read_until(started + timeout)
+                if cancelled is None
+                else output.read_until(started + timeout, cancelled)
+            )
+            if completed is None:
+                cancel_requested = True
+                raise subprocess.TimeoutExpired(argv, timeout)
+            if not completed:
+                raise subprocess.TimeoutExpired(argv, timeout)
+            if cancelled is not None and cancelled():
+                cancel_requested = True
                 raise subprocess.TimeoutExpired(argv, timeout)
             child.wait(timeout=max(0.0, started + timeout - time.monotonic()))
         except subprocess.TimeoutExpired:
-            timed_out = True
+            timed_out = not cancel_requested
             _kill_group(child)
             # The pipes close when the group is dead; a grandchild that left the group may
             # keep them open, so reading stops after a grace period either way.
@@ -111,6 +126,7 @@ def run(
         timed_out=timed_out,
         truncated=output.truncated,
         duration_seconds=time.monotonic() - started,
+        cancelled=cancel_requested,
     )
 
 
@@ -230,16 +246,21 @@ class _Output:
         self._limit = limit
         self._open = {stdout.fileno(): self.stdout, stderr.fileno(): self.stderr}
 
-    def read_until(self, deadline: float) -> bool:
-        """Read until both pipes hit EOF (True) or the deadline passes (False)."""
+    def read_until(
+        self, deadline: float, cancelled: Callable[[], bool] | None = None
+    ) -> bool | None:
+        """Read until EOF, the deadline, or cancellation (respectively True, False or None)."""
         with selectors.DefaultSelector() as selector:
             for fd in self._open:
                 selector.register(fd, selectors.EVENT_READ)
             while self._open:
+                if cancelled is not None and cancelled():
+                    return None
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return False
-                for key, _ in selector.select(remaining):
+                wait = min(remaining, 0.05) if cancelled is not None else remaining
+                for key, _ in selector.select(wait):
                     chunk = os.read(key.fd, _READ_CHUNK)
                     if not chunk:
                         selector.unregister(key.fd)
