@@ -83,7 +83,9 @@ def unheard(run: Run, clip: Clip) -> dict:
         "unreviewed": [{"start": 0.0, "end": SOURCE_DURATION}],
     }
     doc["transcript"] = {"raw": None, "corrections": [], "suspect_segments": []}
-    doc["measurements"] = [m for m in doc["measurements"] if m["name"] != "word_prominence"]
+    doc["measurements"] = [
+        m for m in doc["measurements"] if m["name"] in ("speech_rate", "f0_median")
+    ]
     doc["measurements"][0]["settings"] = {"window_s": SOURCE_DURATION}
     finding = deepcopy(EXAMPLE_DOC["findings"][0])
     finding.update(start=1.0, end=1.5)
@@ -621,3 +623,41 @@ def test_compact_carries_no_measurement_and_no_wording_about_word_prominence() -
     assert texts == [absent]
     assert "measurements" not in answer
     assert not any(root in absent.casefold() for root in WORD_ROOTS)
+
+
+def test_speech_rates_show_both_denominators_and_source_times_in_the_full_report():
+    text = report.render(EXAMPLE_DOC).split("`speech_rates`")[1].split("## Транскрипт")[0]
+    assert "общий темп учитывает паузы" in text
+    assert "артикуляционный — только время речи по Silero" in text
+    assert "Запись 0.00–12.00 с, слов: 2; общий темп — 10.00 слов/мин" in text
+    assert "Фрагмент 1.00–7.40 с, слов: 2; общий темп — 18.75 слов/мин" in text
+    assert text.count("артикуляционный темп — 20.00 слов/мин") == 2
+    assert "32 мс" in text and "ASR" in text and "одно слово" in text
+    assert not any(term in text for term in ("норм", "целев", "оценк", "балл"))
+    compact = json.dumps(report.compact(EXAMPLE_DOC), ensure_ascii=False).encode()
+    assert b"speech_rates" not in compact and len(compact) <= 4096
+
+
+def test_report_explains_why_fragment_counts_can_total_less_than_the_recording():
+    doc = deepcopy(EXAMPLE_DOC)
+    [entry] = [m for m in doc["measurements"] if m["name"] == "speech_rates"]
+    assert "Слов вне фрагментов речи" not in report.render(doc)
+    entry["settings"]["words_outside_fragments"] = 1
+    entry["value"][1].update(word_count=1, speech_wpm=9.375, articulation_wpm=10)
+    text = report.render(doc)
+    assert "Слов вне фрагментов речи: 1" in text
+    assert "учтены только в расчёте для всей записи" in text
+
+
+def test_missing_rates_have_russian_reasons_and_never_show_zero_speed():
+    doc = deepcopy(EXAMPLE_DOC)
+    [entry] = [m for m in doc["measurements"] if m["name"] == "speech_rates"]
+    [recording, _] = entry["value"]
+    recording.update(speech_s=None, articulation_wpm=None, articulation_reason="vad_unavailable")
+    entry["value"] = [recording]
+    text = report.render(doc).split("`speech_rates`")[1].split("## Транскрипт")[0]
+    assert "общий темп — 10.00 слов/мин" in text
+    assert "артикуляционный темп — нет данных: детектор речи недоступен" in text
+    recording.update(word_count=None, speech_wpm=None, speech_reason="missing_words")
+    text = report.render(doc).split("`speech_rates`")[1].split("## Транскрипт")[0]
+    assert "слов: —" in text and "нет списка слов ASR" in text and "слов/мин" not in text

@@ -95,6 +95,7 @@ from sound_scout import (
     prepare,
     proc,
     prominence,
+    rates,
     report,
     review,
     runs,
@@ -136,6 +137,7 @@ REVIEW_CALL_FAILED = "review_call_failed"
 NETWORK_DENIED = "network_denied"
 ASR_FAILED = "asr_failed"
 WORD_PROMINENCE_FAILED = "word_prominence_failed"
+SPEECH_RATES_FAILED = "speech_rates_failed"
 NO_BACKEND_REASON = "backend = none: audio backend не выбран (Gate 0)"
 NOT_REQUESTED_REASON = "слой не запрошен"
 CANCELLED_REASON = "отменён"
@@ -676,9 +678,7 @@ def _prepare_stage(
 
 
 def _acoustics_stage(prepared: _Prepared, run: runs.Run, asr_record: dict | None) -> dict:
-    """`acoustics.measure`, whose status is the stage's, then `word_prominence` from the trusted
-    words of this run's raw transcript: present or absent with the reason in the limitations,
-    it never changes the stage status (docs/decisions/0038)."""
+    """Статус этапа задаёт acoustics.measure. Измерения по словам используют один raw."""
     stage = _Stage("acoustics")
     try:
         with stage.step("measure"):
@@ -691,14 +691,40 @@ def _acoustics_stage(prepared: _Prepared, run: runs.Run, asr_record: dict | None
         stage.fragment["measurements"].append(
             gigaam.pause_measurement(vad, prepared.source.duration_s)
         )
-    reason = _word_prominence(stage, prepared, run, asr_record, measured)
+    raw = None
+    try:
+        if asr_record is not None and asr_record["entry"]["status"] == "completed":
+            raw = _measurement_raw(run, asr_record)
+        reason = _word_prominence(stage, prepared, raw, asr_record, measured)
+    except Exception as error:
+        stage.error(WORD_PROMINENCE_FAILED, f"{type(error).__name__}: {error}")
+        reason = f"сбой расчёта ({type(error).__name__}), код {WORD_PROMINENCE_FAILED}"
     if reason is not None:
         stage.fragment["limitations"] = [f"{prominence.NAME} не посчитан: {reason}"]
+    if asr_record is not None:
+        try:
+            with stage.step(rates.NAME):
+                entries = stage.fragment["measurements"]
+                spans = next((m["value"] for m in entries if m["name"] == "speech_spans"), None)
+                entries.append(rates.measure_rates(raw, spans, prepared.source.duration_s))
+        except Exception as error:
+            stage.error(SPEECH_RATES_FAILED, f"{type(error).__name__}: {error}")
+            stage.fragment.setdefault("limitations", []).append(
+                f"{rates.NAME} не получены: сбой расчёта ({type(error).__name__}), "
+                f"код {SPEECH_RATES_FAILED}"
+            )
     return stage.done(measured["status"], measured["reason"])
 
 
+def _measurement_raw(run: runs.Run, asr_record: dict) -> dict:
+    raw_bytes = (run.path / asr.ASR_DIR_NAME / asr.RAW_FILE_NAME).read_bytes()
+    if hashlib.sha256(raw_bytes).hexdigest() != asr_record["fragment"]["artifact"]["sha256"]:
+        raise ValueError(f"{asr.ASR_DIR_NAME}/{asr.RAW_FILE_NAME} differs from its record")
+    return json.loads(raw_bytes)
+
+
 def _word_prominence(
-    stage: _Stage, prepared: _Prepared, run: runs.Run, asr_record: dict | None, measured: dict
+    stage: _Stage, prepared: _Prepared, raw: dict | None, asr_record: dict | None, measured: dict
 ) -> str | None:
     """Add `word_prominence` to the stage's measurements; the reason when there is none."""
     if asr_record is None:
@@ -709,18 +735,8 @@ def _word_prominence(
     if measured["status"] != "completed":
         return f"этап acoustics {measured['status']}: {measured['reason']}"
     assert prepared.mono16k is not None
-    try:
-        with stage.step(prominence.NAME):
-            raw_bytes = (run.path / asr.ASR_DIR_NAME / asr.RAW_FILE_NAME).read_bytes()
-            recorded = asr_record["fragment"]["artifact"]["sha256"]
-            if hashlib.sha256(raw_bytes).hexdigest() != recorded:
-                raise ValueError(f"{asr.ASR_DIR_NAME}/{asr.RAW_FILE_NAME} differs from its record")
-            found = prominence.measure_words(
-                prepared.mono16k.samples, json.loads(raw_bytes), prepared.source.duration_s
-            )
-    except Exception as error:
-        stage.error(WORD_PROMINENCE_FAILED, f"{type(error).__name__}: {error}")
-        return f"сбой расчёта ({type(error).__name__}), код {WORD_PROMINENCE_FAILED}"
+    with stage.step(prominence.NAME):
+        found = prominence.measure_words(prepared.mono16k.samples, raw, prepared.source.duration_s)
     if found["entry"] is None:
         return found["reason"]
     stage.fragment["measurements"].append(found["entry"])

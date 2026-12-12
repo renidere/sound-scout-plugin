@@ -30,7 +30,7 @@ Sound Scout разбирает запись русской речи. Резул�
 
 | Часть | Код |
 |---|---|
-| Транскрипт и измерения | `src/sound_scout/asr.py`, `src/sound_scout/acoustics.py`, `src/sound_scout/prominence.py` |
+| Транскрипт и измерения | `src/sound_scout/asr.py`, `src/sound_scout/acoustics.py`, `src/sound_scout/prominence.py`, `src/sound_scout/rates.py` |
 | Отчёт и сравнение попыток | `src/sound_scout/report.py`, `src/sound_scout/comparison.py` |
 | Очередь заданий | `src/sound_scout/jobs.py` |
 | MCP stdio, 9 инструментов | `src/sound_scout/mcp_server.py`, `docs/mcp.md` |
@@ -272,6 +272,13 @@ run-каталога и трассировку. Stdout содержит толь
   `transcript/corrected.json` — исправления отдельным слоем (см. ниже). У GigaAM `outputs.raw` и
   `outputs.e2e` хранят оба текста и слова с таймкодами; прежние `segments` и `text` представляют
   E2E для существующих потребителей. Поля вероятностей и logprobs Whisper не создаются.
+
+`analyze --layers content,measurements` (также с `sound`) добавляет `speech_rates` в
+`result.json` → `measurements[]` и в раздел «Измерения» файла `report.md`. Сначала идёт запись,
+затем фрагменты. Разрыв речи Silero от 800 мс разделяет фрагменты. Общий темп учитывает паузы,
+артикуляционный — только время речи. Оба показывают число доверенных слов ASR в минуту.
+Для пропуска смотри `speech_reason` или `articulation_reason`.
+[Правило границ и подсчёта слов](docs/decisions/0040-speech-fragments.md).
 
 При `asr.engine = "gigaam"` запрос `content` и `measurements` добавляет `pause_spans` в
 `measurements[]`. Для этого положи локальный [vad.ckpt издателя GigaAM](https://cdn.chatwm.opensmodel.sberdevices.ru/GigaAM/vad.ckpt)

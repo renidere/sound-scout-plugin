@@ -33,6 +33,7 @@ from sound_scout.app import AnalyzeRequest, Busy, CancelToken, RunIncomplete, an
 from sound_scout.config import Asr, Budgets, Config
 from sound_scout.review import BackendDescription, RawReviewResponse, ReviewRequest
 from tests.conftest import WavFactory
+from tests.test_asr import FakeModel, segment, word
 from tests.test_ingest import write_wav
 from tests.test_proc import process_gone
 from tests.test_prominence import utterance
@@ -1051,8 +1052,44 @@ def word_prominence(result: dict) -> list[dict]:
     return [m for m in result["measurements"] if m["name"] == "word_prominence"]
 
 
+def speech_rates(result: dict) -> dict:
+    [entry] = [m for m in result["measurements"] if m["name"] == "speech_rates"]
+    return entry
+
+
 def prominence_limitations(result: dict) -> list[str]:
     return [t for t in result["provenance"]["limitations"] if t.startswith("word_prominence")]
+
+
+@pytest.mark.parametrize("end", [1.22, 1.21], ids=["zero-length", "reversed"])
+def test_whisper_saves_rates_from_valid_words_despite_bad_word_times(tmp_path, monkeypatch, end):
+    config, wav = fake_asr(tmp_path, monkeypatch)
+    watch_transitions(monkeypatch)
+    words = [word(1.02, 1.15, "раз"), word(1.22, end, "два"), word(1.3, 1.45, "три")]
+    model = FakeModel([segment(1, 1.5, "раз два три", words)])
+    monkeypatch.setattr(app.asr, "_load_model", lambda _: model)
+    monkeypatch.setattr(acoustics, "speech_activity", lambda *_: [{"start": 1, "end": 1.5}])
+
+    analysis = analyze(AnalyzeRequest(str(wav), layers=("content", "measurements")), config)
+    saved = json.loads((analysis.run.path / "result.json").read_bytes())
+    findings.validate(saved, run=analysis.run)
+    assert len(model.calls) == 1
+    raw = json.loads((analysis.run.path / "asr/raw.json").read_bytes())
+    assert raw["segments"][0]["words"][1]["end"] == end
+    [prominence] = word_prominence(saved)
+    first, skipped, last = prominence["value"]
+    assert skipped["start"] == skipped["end"] == 1.22
+    assert (skipped["value"], skipped["reason"]) == (None, "no_frames")
+    assert first["value"] is not None and last["value"] is not None
+    entry = speech_rates(saved)
+    assert entry == speech_rates(analysis.result)
+    assert entry["settings"]["word_time_source"] == "faster-whisper"
+    assert entry["settings"]["invalid_word_times"] == 1
+    recording, fragment = entry["value"]
+    assert recording["word_count"] == fragment["word_count"] == 2
+    assert recording["speech_wpm"] == 80 and recording["articulation_wpm"] == 240
+    assert fragment["speech_wpm"] == fragment["articulation_wpm"] == 240
+    assert "Пропущено слов" in (analysis.run.path / "report.md").read_text(encoding="utf-8")
 
 
 def test_word_prominence_has_a_value_per_trusted_word_and_leaves_the_transcript_as_it_is(
@@ -1082,7 +1119,13 @@ def test_word_prominence_has_a_value_per_trusted_word_and_leaves_the_transcript_
     assert entry["validation"]["decision"] == "docs/decisions/0037-word-prominence-rupro.md"
     assert "engine" not in raw
     assert entry["settings"]["word_time_source"] == "faster-whisper"
-    assert word_prominence(json.loads((run.path / "result.json").read_bytes())) == [entry]
+    saved = json.loads((run.path / "result.json").read_bytes())
+    assert word_prominence(saved) == [entry]
+    rates = speech_rates(result)
+    assert rates == speech_rates(saved)
+    assert rates["settings"]["word_time_source"] == "faster-whisper"
+    assert rates["value"][0]["word_count"] == len(words)
+    assert rates["value"][0]["speech_wpm"] == 60 * len(words) / result["source"]["duration_s"]
     assert prominence_limitations(result) == []
     [artifact] = [a for a in result["artifacts"] if a["id"] == "transcript-raw"]
     assert artifact["sha256"] == sha256_of(raw_path)
@@ -1096,6 +1139,7 @@ def test_word_prominence_has_a_value_per_trusted_word_and_leaves_the_transcript_
         assert "Мама" not in text and "мыла" not in text, name
     markdown = (run.path / "report.md").read_text(encoding="utf-8")
     assert entry["validation"]["decision"] in markdown
+    assert "`speech_rates`" in markdown and "артикуляционный темп" in markdown
     assert (
         f"- `word_prominence`: индекс наличия pitch accent у {len(words)} слов из {len(words)} "
         "в 1 сегментах ASR; без значения — 0." in markdown
@@ -1127,6 +1171,7 @@ def test_without_the_content_layer_there_is_no_word_prominence_and_the_result_sa
 
     assert result["stages"]["acoustics"]["status"] == "completed"
     assert word_prominence(result) == []
+    assert not any(m["name"] == "speech_rates" for m in result["measurements"])
     assert prominence_limitations(result) == [
         "word_prominence не посчитан: слой content не запрошен, индексу нужны доверенные слова ASR"
     ]
@@ -1142,6 +1187,8 @@ def test_with_asr_unavailable_there_is_no_word_prominence_and_measurements_keep_
     assert result["stages"]["acoustics"]["status"] == "completed"
     assert result["capabilities"]["layers"]["measurements"]["available"] is True
     assert word_prominence(result) == []
+    recording = speech_rates(result)["value"][0]
+    assert recording["word_count"] is None and recording["speech_reason"] == "asr_unavailable"
     [limitation] = prominence_limitations(result)
     assert limitation.startswith("word_prominence не посчитан: этап asr unavailable: ")
     assert not (analysis.run.path / "asr" / "raw.json").exists()
@@ -1162,6 +1209,7 @@ def test_without_trusted_words_there_is_no_word_prominence_and_the_raw_transcrip
     assert result["stages"]["asr"]["status"] == "completed"
     assert result["stages"]["acoustics"]["status"] == "completed"
     assert word_prominence(result) == []
+    assert speech_rates(result)["value"][0]["word_count"] == 0
     assert prominence_limitations(result) == [
         "word_prominence не посчитан: в транскрипте нет доверенных слов"
     ]
@@ -1209,11 +1257,56 @@ def test_without_f0_there_is_no_word_prominence_and_the_stage_keeps_its_status(
 
     assert record["entry"]["status"] == "completed"
     assert record["errors"] == []
-    assert [m["name"] for m in record["fragment"]["measurements"]] == list(
-        acoustics.MEASUREMENT_NAMES
-    )
+    assert [m["name"] for m in record["fragment"]["measurements"]] == [
+        *acoustics.MEASUREMENT_NAMES,
+        "speech_rates",
+    ]
+    [row] = speech_rates(record["fragment"])["value"]
+    assert row["speech_wpm"] == 120 and row["word_count"] == 2
+    assert row["articulation_wpm"] is None and row["articulation_reason"] == "no_speech"
     assert record["fragment"]["limitations"] == [
         "word_prominence не посчитан: ни одно слово не получило значение: no_voiced_frames — 2"
+    ]
+
+
+def test_rates_survive_prominence_failure_but_do_not_swallow_cancellation(tmp_path, monkeypatch):
+    words = [{"word": " тихо", "start": 0.1, "end": 0.4}]
+    inputs = acoustics_inputs(tmp_path, np.zeros(16_000), words)
+    monkeypatch.setattr(acoustics, "speech_activity", lambda *_: [{"start": 0.0, "end": 0.5}])
+
+    def fail(*args):
+        raise ValueError
+
+    monkeypatch.setattr(app.prominence, "measure_words", fail)
+    result = app._acoustics_stage(*inputs)
+    assert [e["code"] for e in result["errors"]] == [app.WORD_PROMINENCE_FAILED]
+    assert speech_rates(result["fragment"])["value"][0]["articulation_wpm"] == 120
+
+    def cancel(*args):
+        raise app.WorkerStopped
+
+    monkeypatch.setattr(app.rates, "measure_rates", cancel)
+    with pytest.raises(app.WorkerStopped):
+        app._acoustics_stage(*inputs)
+
+
+def test_rate_failure_keeps_the_other_measurements_and_reports_the_error(tmp_path, monkeypatch):
+    samples, words = utterance()
+    inputs = acoustics_inputs(tmp_path, samples, words)
+
+    def fail(*args):
+        raise ValueError("invalid interval")
+
+    monkeypatch.setattr(app.rates, "measure_rates", fail)
+    record = app._acoustics_stage(*inputs)
+    assert record["entry"]["status"] == "completed"
+    assert word_prominence(record["fragment"])
+    assert record["errors"] == [
+        {
+            "stage": "acoustics",
+            "code": app.SPEECH_RATES_FAILED,
+            "message": "ValueError: invalid interval",
+        }
     ]
 
 
@@ -1229,6 +1322,8 @@ def test_a_raw_transcript_that_differs_from_its_record_gives_no_word_prominence_
     assert record["entry"]["status"] == "completed"
     assert [e["code"] for e in record["errors"]] == [app.WORD_PROMINENCE_FAILED]
     assert "word_prominence" not in [m["name"] for m in record["fragment"]["measurements"]]
+    for row in speech_rates(record["fragment"])["value"]:
+        assert row["word_count"] is None and row["speech_reason"] == "asr_unavailable"
     [limitation] = record["fragment"]["limitations"]
     assert limitation.startswith("word_prominence не посчитан: сбой расчёта (ValueError)")
 
@@ -1247,6 +1342,9 @@ def test_measurements_that_are_not_completed_give_no_word_prominence(
     record = app._acoustics_stage(prepared, run, asr_record)
 
     assert record["entry"]["status"] == "unavailable"
+    [row] = speech_rates(record["fragment"])["value"]
+    assert row["word_count"] == len(words) and row["speech_wpm"] > 0
+    assert row["articulation_wpm"] is None and row["articulation_reason"] == "vad_unavailable"
     assert "word_prominence" not in [m["name"] for m in record["fragment"]["measurements"]]
     assert record["fragment"]["limitations"] == [
         "word_prominence не посчитан: этап acoustics unavailable: onnxruntime is not installed"

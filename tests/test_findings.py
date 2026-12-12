@@ -134,7 +134,9 @@ def document(run: Run, built: Built, outcome: review.ReviewOutcome) -> dict:
     doc["run_id"] = run.run_id
     doc["source"]["duration_s"] = SOURCE_DURATION
     # its words point into the example's own transcript artifact and 12 s source
-    doc["measurements"] = [m for m in doc["measurements"] if m["name"] != "word_prominence"]
+    doc["measurements"] = [
+        m for m in doc["measurements"] if m["name"] in ("speech_rate", "f0_median")
+    ]
     doc["findings"] = deepcopy(built.findings)
     doc["unlocalized"] = deepcopy(built.unlocalized)
     doc["artifacts"] = deepcopy(built.artifacts)

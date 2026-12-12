@@ -354,10 +354,16 @@ def test_identity_skips_the_gigaam_probe_without_an_asr_layer(
     assert "gigaam_vad" not in identity["model"]
 
 
-def test_content_alone_skips_native_vad(gigaam_config, fake_process, vad_weights):
-    request = app.AnalyzeRequest("x", layers=("content",))
+def test_content_alone_skips_native_vad(
+    gigaam_config, fake_process, vad_weights, in_process, monkeypatch
+):
+    wav = write_wav(gigaam_config.allowed_roots[0] / "test.wav", np.full(32000, 1000), 16000)
+    monkeypatch.setattr(asr.acoustics, "speech_activity", lambda *_: [{"start": 0.0, "end": 2.0}])
+    request = app.AnalyzeRequest(str(wav), layers=("content",))
     identity = app._identity(request, gigaam_config, app._Preflight(None, "0" * 64, None))
     assert "gigaam_vad" not in identity["model"]
+    result = app.analyze(request, gigaam_config).result
+    assert result["stages"]["asr"]["status"] == "completed" and result["measurements"] == []
 
 
 def test_vad_checkpoint_closes_directory_descriptor(tmp_path):
@@ -456,6 +462,11 @@ def test_gigaam_word_prominence_reports_timing_limits_without_whisper_validation
     findings.validate(saved, run=run)
     raw = json.loads((run.path / "asr/raw.json").read_bytes())
     assert raw["engine"] == "gigaam" and raw["segments"][0]["words"] == words
+    [rates] = [m for m in saved["measurements"] if m["name"] == "speech_rates"]
+    assert rates["value"][0]["word_count"] == len(words)
+    assert rates["settings"]["word_time_source"] == "gigaam_e2e"
+    assert "validation" not in rates
+    assert "без поправки" in " ".join(rates["limitations"])
     [entry] = [m for m in saved["measurements"] if m["name"] == "word_prominence"]
     assert all(v["value"] is not None for v in entry["value"])
     assert [(v["start"], v["end"]) for v in entry["value"]] == [
@@ -465,6 +476,7 @@ def test_gigaam_word_prominence_reports_timing_limits_without_whisper_validation
     assert entry["settings"]["word_time_source"] == "gigaam_e2e"
     markdown = (run.path / "report.md").read_text(encoding="utf-8")
     measurements = markdown.split("## Измерения")[1].split("## ")[0]
+    assert "без поправки" in measurements and "артикуляционный темп" in measurements
     for text in (" ".join(entry["limitations"]), measurements):
         assert "GigaAM E2E" in text and "приблизительн" in text
         assert "RuPro" in text and "161 мс" in text and "позже" in text
@@ -490,11 +502,19 @@ def test_pause_spans_saved_from_native_vad_only(
 ):
     wav = write_wav(gigaam_config.allowed_roots[0] / "test.wav", np.full(32000, 1000), 16000)
     silero = [{"start": 0.0, "end": 2.0}]
-    monkeypatch.setattr(asr.acoustics, "speech_activity", lambda *_: silero)
+    measured = [{"start": 0.1, "end": 0.6}, {"start": 1.4, "end": 1.9}]
+    calls = []
+
+    def speech_activity(*args):
+        calls.append(len(args[0]))
+        return measured if len(calls) == 2 else silero
+
+    monkeypatch.setattr(asr.acoustics, "speech_activity", speech_activity)
     vad_reply["gigaam_vad"] = {"spans": spans}
     request = app.AnalyzeRequest(str(wav), "pauses", ("content", "measurements"))
     started = time.monotonic()
-    run = app.analyze(request, gigaam_config).run
+    analysis = app.analyze(request, gigaam_config)
+    run = analysis.run
     vad_deadline = fake_process[1][0]["vad_deadline"]
     assert started < vad_deadline < started + gigaam_config.budgets.worker_deadline_seconds
     saved = json.loads((run.path / "result.json").read_bytes())
@@ -503,6 +523,18 @@ def test_pause_spans_saved_from_native_vad_only(
     raw = json.loads((run.path / "asr/raw.json").read_bytes())
     assert raw["speech_spans"] == silero and "gigaam_vad" not in raw
     assert raw["segments"][0]["words"] == fake_outputs(2)["e2e"]["segments"][0]["words"]
+    [artifact] = [a for a in saved["artifacts"] if a["kind"] == "transcript_raw"]
+    assert (
+        hashlib.sha256((run.path / "asr/raw.json").read_bytes()).hexdigest() == artifact["sha256"]
+    )
+    [rates] = [m for m in saved["measurements"] if m["name"] == "speech_rates"]
+    assert rates in analysis.result["measurements"]
+    recording, first, second = rates["value"]
+    assert recording["speech_wpm"] == 30 and recording["articulation_wpm"] == 60
+    assert (first["start"], first["end"], first["word_count"]) == (0.1, 0.6, 1)
+    assert (second["start"], second["end"], second["word_count"]) == (1.4, 1.9, 0)
+    assert second["speech_wpm"] is None and second["speech_reason"] == "no_trusted_words"
+    assert calls == [32000, 32000, 12000]  # ASR, acoustics, word_prominence
     [pause] = [m for m in saved["measurements"] if m["name"] == "pause_spans"]
     assert pause["value"] == expected and pause["reason"] is None and pause["unit"] == "s"
     assert pause["method"] == "gigaam_vad"

@@ -213,7 +213,7 @@ def _segment_values(mono16k: np.ndarray, segment: dict, position: int, limit: fl
         values.append(
             {
                 "start": _clamped(start, limit),
-                "end": _clamped(stop, limit),
+                "end": _clamped(max(stop, start), limit),
                 "transcript_ref": {
                     "artifact_ref": TRANSCRIPT_ARTIFACT_ID,
                     "pointer": f"$.segments[{position}].words[{j}]",

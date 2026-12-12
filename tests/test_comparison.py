@@ -268,21 +268,18 @@ def test_improved_needs_an_issue_in_a_and_none_in_b_and_carries_both_attempts(
     assert not any(text.startswith("попытка") for text in result["limitations"])
 
 
-def test_the_word_prominence_entry_does_not_change_the_verdict(
-    config: Config, make_attempt
-) -> None:
+@pytest.mark.parametrize("name", ["word_prominence", "speech_rates"])
+def test_word_measurements_do_not_change_the_verdict(config: Config, make_attempt, name) -> None:
     run_a = make_attempt(observations=(STRESS,))
     run_b = make_attempt(observations=(NEUTRAL_STRESS,), frequency=230.0)
     with_entry = app.compare(run_a, run_b, "emphasis_on:мыла", config).result
     for run_id in (run_a, run_b):
         path = run_dir(config, run_id) / "result.json"
         names = [m["name"] for m in json.loads(path.read_text(encoding="utf-8"))["measurements"]]
-        assert "word_prominence" in names
+        assert name in names
 
         def drop(result: dict) -> None:
-            result["measurements"] = [
-                m for m in result["measurements"] if m["name"] != "word_prominence"
-            ]
+            result["measurements"] = [m for m in result["measurements"] if m["name"] != name]
 
         rewrite_json(path, drop)
 

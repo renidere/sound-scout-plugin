@@ -45,7 +45,7 @@
     "input_modalities": ["text"],
     "audio_payload_sha256": null,
     "prompt_sha256": null,
-    "schema_sha256": "611834e6af0ce91dc0c412bcf886690512a0650297632840b783d6276440407a",
+    "schema_sha256": "8064b6541bb17b76d183438b0e3880679ec564b9f49814ee90d505766ccf9e97",
     "transformations": [
       { "name": "resample", "settings": { "sample_rate": 16000, "channels": 1 } }
     ],
@@ -139,6 +139,52 @@
         "coverage": 0.831
       },
       "limitations": ["synthetic: pitch accent presence only; values compare within one ASR segment"],
+      "reason": null
+    },
+    {
+      "name": "speech_spans",
+      "value": [{ "start": 1, "end": 4 }, { "start": 4.4, "end": 7.4 }],
+      "unit": "s",
+      "method": "silero_vad",
+      "settings": { "window_ms": 32 },
+      "limitations": ["synthetic: two intervals of speech"],
+      "reason": null
+    },
+    {
+      "name": "speech_rates",
+      "value": [
+        {
+          "scope": "recording",
+          "start": 0, "end": 12, "duration_s": 12, "speech_s": 6,
+          "word_count": 2, "speech_wpm": 10, "articulation_wpm": 20,
+          "speech_reason": null, "articulation_reason": null
+        },
+        {
+          "scope": "fragment",
+          "start": 1, "end": 7.4, "duration_s": 6.4, "speech_s": 6,
+          "word_count": 2, "speech_wpm": 18.75, "articulation_wpm": 20,
+          "speech_reason": null, "articulation_reason": null
+        }
+      ],
+      "unit": "words/min",
+      "method": "60 × word_count / duration_s; 60 × word_count / speech_s",
+      "settings": {
+        "speech_source": "speech_spans",
+        "word_source": "transcript.raw",
+        "word_time_source": "faster-whisper",
+        "fragment_rule": "v1: split Silero union at gaps >= gap_ms; [start, end)",
+        "gap_ms": 800,
+        "word_count_rule": "trusted segments[].words[] with letters or digits and positive duration inside recording; include repeats",
+        "assignment": "largest positive overlap; earliest fragment on tie; else recording only",
+        "invalid_word_times": 1,
+        "words_outside_fragments": 0
+      },
+      "limitations": [
+        "Шаг Silero — 32 мс. Границы фрагментов не обозначают границы фраз.",
+        "ASR может пропускать слова и сдвигать их границы.",
+        "На коротком интервале одно слово сильно меняет темп.",
+        "Подсчёт неполный. Пропущено слов с неверным временем: 1."
+      ],
       "reason": null
     }
   ],

@@ -981,3 +981,58 @@ def test_word_prominence_holds_values_per_word_not_time_ranges(doc: dict) -> Non
 def test_an_empty_list_is_still_an_empty_range_list_not_a_word_list(doc: dict) -> None:
     word_entry(doc)["value"] = []
     validate(doc)
+
+
+def rate_entry(doc: dict) -> dict:
+    return next(m for m in doc["measurements"] if m["name"] == "speech_rates")
+
+
+def test_speech_rates_extend_v1_2_without_requiring_new_data(doc: dict) -> None:
+    validate(doc)
+    doc["measurements"].remove(rate_entry(doc))
+    assert doc["schema_version"] == "1.2"
+    validate(doc)
+
+
+@pytest.mark.parametrize(
+    ("change", "error"),
+    [
+        ({"name": "other"}, "rate rows require speech_rates"),
+        ({"value": []}, "requires rate rows"),
+        ({"value": [{"start": 0, "end": 1}]}, "requires rate rows"),
+        ({"value": 20}, "requires rate rows"),
+        ({"unit": "syllables/s"}, "words/min"),
+        ({"reason": "missing"}, "must be null"),
+    ],
+)
+def test_speech_rates_shape_matches_name(doc, change, error):
+    rate_entry(doc).update(change)
+    assert_rejected(doc, error)
+
+
+@pytest.mark.parametrize(
+    ("index", "change", "error"),
+    [
+        (0, {"scope": "fragment"}, "cover the recording"),
+        (0, {"end": 11}, "cover the recording"),
+        (1, {"scope": "recording"}, "expected a fragment"),
+        (1, {"end": 13}, "exceeds source duration"),
+        (1, {"duration_s": 7}, "must equal end - start"),
+        (1, {"speech_s": 7}, "exceeds interval duration"),
+        (1, {"speech_s": 5}, "speech duration must match"),
+        (1, {"word_count": 0}, "inconsistent word count"),
+        (1, {"speech_wpm": None, "speech_reason": " "}, "required when rate is null"),
+        (1, {"articulation_reason": "no_speech"}, "must be null when rate is present"),
+        (0, {"speech_wpm": float("inf")}, "NaN/Infinity"),
+        (1, {"word": "лишнее"}, "must be a valid nullable number"),
+    ],
+)
+def test_speech_rate_rows_are_closed_and_consistent(doc, index, change, error):
+    rate_entry(doc)["value"][index].update(change)
+    assert_rejected(doc, error)
+
+
+def test_fragments_must_be_ordered_and_separated(doc):
+    rows = rate_entry(doc)["value"]
+    rows.append(rows[1].copy())
+    assert_rejected(doc, "fragments must be ordered")

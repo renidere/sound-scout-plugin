@@ -284,6 +284,9 @@ def render(result: dict) -> str:
         if m["name"] == schema.WORD_MEASUREMENT and isinstance(value, list):
             lines += _word_prominence_lines(m)
             continue
+        if m["name"] == schema.RATE_MEASUREMENT:
+            lines += _rate_lines(m)
+            continue
         if value is None:
             shown = f"не получено: {m['reason']}"
         elif isinstance(value, list):
@@ -391,6 +394,45 @@ def render(result: dict) -> str:
         f"- `{a['id']}` ({a['kind']}): [`{a['path']}`]({a['path']})" for a in result["artifacts"]
     ]
     return "\n".join(lines) + "\n"
+
+
+_RATE_REASONS = {
+    "asr_unavailable": "нет проверенного транскрипта ASR",
+    "missing_words": "нет списка слов ASR",
+    "no_trusted_words": "нет доверенных слов",
+    "invalid_word_times": "неверные границы слов",
+    "no_speech": "Silero не обнаружил речь",
+    "vad_unavailable": "детектор речи недоступен",
+    "invalid_duration": "неверная длительность",
+}
+
+
+def _rate_text(row: dict, rate: str) -> str:
+    if reason := row[f"{rate}_reason"]:
+        return "нет данных: " + _RATE_REASONS.get(reason, reason)
+    return f"{row[f'{rate}_wpm']:.2f} слов/мин"
+
+
+def _rate_lines(m: dict) -> list[str]:
+    lines = [
+        "- `speech_rates`: общий темп учитывает паузы, артикуляционный — только время речи "
+        f"по Silero. Разрыв от {schema.FRAGMENT_GAP_MS} мс разделяет фрагменты."
+    ]
+    if m["value"] is None:
+        lines.append(f"  - нет данных: {_RATE_REASONS[m['reason']]}.")
+    for row in m["value"] or []:
+        scope = "Запись" if row["scope"] == "recording" else "Фрагмент"
+        lines.append(
+            f"  - {scope} {_span(row)}, слов: {_cell(row['word_count'])}; "
+            f"общий темп — {_rate_text(row, 'speech')}; "
+            f"артикуляционный темп — {_rate_text(row, 'articulation')}."
+        )
+    outside = m["settings"].get("words_outside_fragments")
+    if isinstance(outside, int) and outside > 0:
+        lines.append(
+            f"  - Слов вне фрагментов речи: {outside}. Они учтены только в расчёте для всей записи."
+        )
+    return lines + [f"  - ограничение: {text}" for text in m["limitations"]]
 
 
 def _word_prominence_lines(m: dict) -> list[str]:

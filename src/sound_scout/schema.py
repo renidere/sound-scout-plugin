@@ -46,6 +46,8 @@ SOUND_CATEGORIES = (
 )
 MEASUREMENT_CATEGORIES = ("tempo", "level", "pitch_range", "pause_length")
 WORD_MEASUREMENT = "word_prominence"
+RATE_MEASUREMENT = "speech_rates"
+FRAGMENT_GAP_MS = 800
 TRANSCRIPT_CATEGORIES = ("filler_words", "content")
 CATEGORY_BASES = {
     **dict.fromkeys(SOUND_CATEGORIES, ("audio_model_observation", "human_verified")),
@@ -516,8 +518,18 @@ def _measurement_errors(result: dict) -> list[str]:
         if measurement["value"] is None and not _text(measurement["reason"])
     ]
     artifacts = {artifact["id"]: artifact for artifact in result["artifacts"]}
+    rates_seen = False
     for i, measurement in enumerate(result["measurements"]):
         values = measurement["value"]
+        if measurement["name"] == RATE_MEASUREMENT:
+            if rates_seen:
+                errors.append(f"$.measurements[{i}]: duplicate {RATE_MEASUREMENT}")
+            rates_seen = True
+            errors += _rate_errors(
+                measurement, f"$.measurements[{i}]", result["source"]["duration_s"]
+            )
+        elif isinstance(values, list) and values and "scope" in values[0]:
+            errors.append(f"$.measurements[{i}].name: rate rows require {RATE_MEASUREMENT}")
         if (
             measurement["name"] == WORD_MEASUREMENT
             and isinstance(values, list)
@@ -540,6 +552,51 @@ def _measurement_errors(result: dict) -> list[str]:
                 )
             elif artifact["sha256"] is None:
                 errors.append(f"{path}.transcript_ref.artifact_ref: {ref!r} must carry a sha256")
+    return errors
+
+
+def _rate_errors(measurement: dict, path: str, duration: float) -> list[str]:
+    errors = []
+    if measurement["unit"] != "words/min" or "validation" in measurement:
+        errors.append(f"{path}: speech_rates requires words/min and no validation")
+    rows = measurement["value"]
+    if rows is None:
+        if duration > 0 or measurement["reason"] != "invalid_duration":
+            errors.append(f"{path}: null speech_rates requires invalid_duration")
+        return errors
+    if not isinstance(rows, list) or not rows or "scope" not in rows[0]:
+        return [f"{path}.value: speech_rates requires rate rows"]
+    if measurement["reason"] is not None:
+        errors.append(f"{path}.reason: must be null with rate rows")
+    for i, row in enumerate(rows):
+        prefix = f"{path}.value[{i}]"
+        start, end = row["start"], row["end"]
+        if i == 0:
+            if row["scope"] != "recording" or start != 0 or end != duration:
+                errors.append(f"{prefix}: first row must cover the recording")
+        elif row["scope"] != "fragment" or not row["speech_s"]:
+            errors.append(f"{prefix}: expected a fragment with speech")
+        elif i > 1 and round((start - rows[i - 1]["end"]) * 1e6) < FRAGMENT_GAP_MS * 1000:
+            errors.append(f"{prefix}: fragments must be ordered and separated by >= 800 ms")
+        if not math.isclose(row["duration_s"], end - start, abs_tol=1e-12):
+            errors.append(f"{prefix}.duration_s: must equal end - start")
+        if (row["speech_s"] or 0) > row["duration_s"]:
+            errors.append(f"{prefix}.speech_s: exceeds interval duration")
+        for rate, seconds in (("speech", row["duration_s"]), ("articulation", row["speech_s"])):
+            value, reason = row[f"{rate}_wpm"], row[f"{rate}_reason"]
+            expected = 60 * row["word_count"] / seconds if seconds and row["word_count"] else None
+            if value is None:
+                if not _text(reason):
+                    errors.append(f"{prefix}.{rate}_reason: required when rate is null")
+                if expected is not None and math.isfinite(expected):
+                    errors.append(f"{prefix}.{rate}_wpm: missing rate")
+            else:
+                if reason is not None:
+                    errors.append(f"{prefix}.{rate}_reason: must be null when rate is present")
+                if expected is None or not math.isclose(value, expected):
+                    errors.append(f"{prefix}.{rate}_wpm: inconsistent word count or duration")
+    if not math.isclose(rows[0]["speech_s"] or 0, math.fsum(r["speech_s"] or 0 for r in rows[1:])):
+        errors.append(f"{path}.value: speech duration must match the fragments")
     return errors
 
 
