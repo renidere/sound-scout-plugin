@@ -141,7 +141,10 @@ def component_config(config: Config, component: str) -> dict[str, object]:
         case "asr":
             if config.asr.engine == "faster-whisper":
                 return {"model": config.asr.model, "revision": config.asr.revision}
-            return asdict(config.asr)
+            settings = asdict(config.asr)
+            if settings["gigaam_device"] == "cpu":
+                del settings["gigaam_device"]  # сохранить отпечатки прежних CPU-запусков
+            return settings
         case "acoustics":
             return {}
         case "audio_review":

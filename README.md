@@ -65,12 +65,12 @@ Python 3.13 и `uv`, системный FFmpeg, `faster-whisper` (ASR по ум�
 
 ## Модели на стенде
 
-Стенд — станция разработки: только CPU, без сети.
+Стенд — станция разработки, без сети. По умолчанию распознавание работает на CPU.
 
 | Роль | Модель |
 |---|---|
 | ASR по умолчанию | `mobiuslabsgmbh/faster-whisper-large-v3-turbo` @ `0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf`, int8 |
-| ASR по `asr.engine = "gigaam"` | GigaAM `v4_rnnt`, изолированный CPU runtime, пины в `docs/dependencies.md` §9 |
+| ASR по `asr.engine = "gigaam"` | GigaAM `v4_rnnt`, CPU или постоянный CUDA-процесс приложения, пины в `docs/dependencies.md` §9 |
 | VAD | Silero VAD из `faster-whisper` |
 | Audio backend | нет (`backend = none`) |
 

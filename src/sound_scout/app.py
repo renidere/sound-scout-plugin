@@ -66,6 +66,7 @@ import multiprocessing
 import os
 import pickle
 import signal
+import socket
 import sys
 import threading
 import time
@@ -393,6 +394,8 @@ def _asr_identity(
             deadline=deadline,
             cancelled=None if cancel is None else lambda: cancel.cancelled,
         )
+        if config.asr.gigaam_device == "cuda":
+            return {"engine": gigaam.ENGINE, "device": "cuda", "fp16_encoder": True, **identity}
         return {"engine": gigaam.ENGINE, **identity}
     snapshot, missing = doctor.snapshot(config.asr.model, config.asr.revision)
     return {
@@ -452,16 +455,25 @@ def _start_worker(
 ) -> BaseProcess:
     # spawn, not fork: forking a threaded process (the MCP server) is unsafe.
     context = multiprocessing.get_context("spawn")
+    # spawn закрывает stdin. Передаём только уже соединённую локальную пару оператора.
+    channel = None
+    if config.asr.gigaam_device == "cuda" and "content" in request.layers:
+        channel = gigaam.local_channel()
     process = context.Process(
         target=_work,
         args=(
             LOADED_CODE,
             pickle.dumps((request, config, run, backend, audio_sha256, os.getpid())),
+            channel,
         ),
         name="sound-scout-worker",
         daemon=False,
     )
-    process.start()
+    try:
+        process.start()
+    finally:
+        if channel is not None:
+            channel.close()
     return process
 
 
@@ -474,7 +486,7 @@ def _stop(process: BaseProcess) -> None:
         process.join()
 
 
-def _work(expected_code: str | None, payload: bytes) -> None:
+def _work(expected_code: str | None, payload: bytes, channel: socket.socket | None = None) -> None:
     """The worker process: every stage in order, a record after each; nothing at all on other
     code than its caller's (`CODE_CHANGED_EXIT`). The arguments come pickled in `payload`, loaded
     only after the check, so a change to them or their classes is still `code_changed`."""
@@ -486,6 +498,9 @@ def _work(expected_code: str | None, payload: bytes) -> None:
     sys.stdout = sys.stderr
     signal.signal(signal.SIGTERM, _raise_stopped)
     guard.install_network_guard(config)
+    if channel is not None:
+        os.dup2(channel.fileno(), 0, inheritable=False)
+        channel.close()
     try:
         _run_stages(request, config, run, backend, audio_sha256)
     except WorkerStopped:
