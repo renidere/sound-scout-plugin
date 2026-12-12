@@ -1,8 +1,9 @@
 """`word_prominence`: the word index of `PROSODY-RULE v1` per word of the trusted ASR segments.
 
 What it is and what it is not (docs/decisions/0038-word-prominence-measurement.md): the confirmatory
-run of 0037 checked one thing — that the index separates words with a RuPro `word_pa` pitch accent
-from words without one in the same intonation phrase (RUEG 1.0, Russian monolingual narratives).
+run of 0037 used Whisper word times. It checked separation of words with a RuPro `word_pa` pitch
+accent from those without one in the same intonation phrase (RUEG 1.0, monolingual Russian stories).
+Only Whisper entries carry `validation`. GigaAM E2E word times are approximate (#222).
 The value is the raw index, comparable only between words of one ASR segment; there is no
 threshold and no 0/1. It is a measurement, never a finding, and it changes no backend status.
 
@@ -29,7 +30,7 @@ from pathlib import Path
 import numpy as np
 import parselmouth
 
-from sound_scout import acoustics, asr, schema
+from sound_scout import acoustics, asr, gigaam, schema
 from sound_scout.doctor import installed_version
 from sound_scout.findings import TRANSCRIPT_ARTIFACT_ID
 
@@ -53,14 +54,23 @@ VALIDATION = {
     "ci95": [0.739, 0.788],
     "coverage": 0.831,
 }
-LIMITATIONS = [
+WHISPER_LIMITATIONS = [
     "Проверено только наличие pitch accent: на RuPro (RUEG 1.0, монолингвальные пересказы на "
     "русском, 37 говорящих) AUC 0,763, 95 % CI 0,739–0,788 (0037).",
+    "Единица нормировки — сегмент ASR, не интонационная фраза; на RuPro проверялись IP с медианой "
+    "2 слова.",
+]
+GIGAAM_LIMITATIONS = [
+    "Границы слов GigaAM E2E приблизительны. Независимую проверку индекса с этими границами "
+    "не проводили.",
+    "В диагностике на RuPro (#222) GigaAM E2E ставила начало слова по медиане на 161 мс позже "
+    "WebMAUS. WebMAUS — автоматическое выравнивание, не ручной эталон. Это не поправка к времени.",
+    "Единица нормировки — сегмент ASR, не интонационная фраза.",
+]
+LIMITATIONS = [
     "Значения сравнимы только между словами одного сегмента ASR. Порога нет: значение не "
     "означает «акцент есть» или «акцента нет».",
     "Времена слов дают ASR; ошибка ASR сдвигает или теряет слово.",
-    "Единица нормировки — сегмент ASR, не интонационная фраза; на RuPro проверялись IP с медианой "
-    "2 слова.",
     "Сигнал — производная 16 кГц рабочего моно без усиления.",
     "Измерение не меняет статус audio backend.",
 ]
@@ -180,10 +190,15 @@ def measure_words(mono16k: np.ndarray, raw: dict, duration_s: float) -> dict:
         "unit": UNIT,
         "method": METHOD,
         "settings": _settings(len(segments), len(values), with_value, missing),
-        "validation": dict(VALIDATION, ci95=list(VALIDATION["ci95"])),
-        "limitations": list(LIMITATIONS),
         "reason": None,
     }
+    if raw.get("engine") == gigaam.ENGINE:
+        entry["settings"]["word_time_source"] = "gigaam_e2e"
+        entry["limitations"] = GIGAAM_LIMITATIONS + LIMITATIONS
+    else:
+        entry["settings"]["word_time_source"] = "faster-whisper"
+        entry["limitations"] = WHISPER_LIMITATIONS + LIMITATIONS
+        entry["validation"] = dict(VALIDATION, ci95=list(VALIDATION["ci95"]))
     return {"entry": entry, "reason": None}
 
 

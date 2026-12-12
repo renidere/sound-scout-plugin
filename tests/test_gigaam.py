@@ -13,9 +13,11 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from sound_scout import app, asr, doctor, gigaam, gigaam_worker, proc, smoke
+from sound_scout import app, asr, doctor, findings, gigaam, gigaam_worker, proc, smoke
 from sound_scout.config import Asr, Config
 from sound_scout.runs import open_run
+from tests.test_ingest import write_wav
+from tests.test_prominence import utterance
 
 REVISION = "323ca6982c2238f9a7dd728e769dce09e1bcb908"
 IDENTITY = {"audio": None, "model": None, "preprocessing": None, "ranges": None}
@@ -111,7 +113,7 @@ def fake_process(monkeypatch: pytest.MonkeyPatch):
             }
         )
 
-    monkeypatch.setattr(gigaam.proc, "run", run)
+    monkeypatch.setattr(gigaam, "proc", SimpleNamespace(run=run))
     return calls, requests
 
 
@@ -377,6 +379,49 @@ def test_gigaam_writes_raw_and_e2e_with_words_and_no_whisper_confidences(
     assert {item["name"] for item in receipt["files"]} == set(gigaam.MODEL_FILES)
     assert receipt["code"] == raw["code"] and receipt["environment"] == raw["environment"]
     assert receipt["audio_uploaded"] is False and receipt["paid_inference_called"] is False
+
+
+def test_gigaam_word_prominence_reports_timing_limits_without_whisper_validation(
+    gigaam_config: Config, fake_process, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    samples, words = utterance()
+    wav = gigaam_config.allowed_roots[0] / "speech.wav"
+    write_wav(wav, np.round(samples * 32767), 16_000)
+    duration = len(samples) / 16_000
+    outputs = fake_outputs(duration)
+    text = "".join(w["word"] for w in words)
+    segment = {"start": 0.0, "end": duration, "text": text, "words": words}
+    outputs["e2e"] = {"text": text, "segments": [segment]}
+    monkeypatch.setattr(sys.modules[__name__], "fake_outputs", lambda _: outputs)
+
+    def execute_in_process(request, config, run, backend, audio_sha256, *_):
+        app._run_stages(request, config, run, backend, audio_sha256)
+
+    monkeypatch.setattr(app, "_execute", execute_in_process)
+
+    request = app.AnalyzeRequest(str(wav), layers=("content", "measurements", "sound"))
+    run = app.analyze(request, gigaam_config).run
+
+    saved = json.loads((run.path / "result.json").read_bytes())
+    findings.validate(saved, run=run)
+    raw = json.loads((run.path / "asr/raw.json").read_bytes())
+    assert raw["engine"] == "gigaam" and raw["segments"][0]["words"] == words
+    [entry] = [m for m in saved["measurements"] if m["name"] == "word_prominence"]
+    assert all(v["value"] is not None for v in entry["value"])
+    assert [(v["start"], v["end"]) for v in entry["value"]] == [
+        (w["start"], w["end"]) for w in words
+    ]
+    assert "validation" not in entry
+    assert entry["settings"]["word_time_source"] == "gigaam_e2e"
+    markdown = (run.path / "report.md").read_text(encoding="utf-8")
+    measurements = markdown.split("## Измерения")[1].split("## ")[0]
+    for text in (" ".join(entry["limitations"]), measurements):
+        assert "GigaAM E2E" in text and "приблизительн" in text
+        assert "RuPro" in text and "161 мс" in text and "позже" in text
+        assert "WebMAUS" in text and "автоматическ" in text and "#222" in text
+        assert "0037" not in text and "0,763" not in text and "PASS" not in text
+    assert saved["stages"]["audio_review"]["status"] == "unavailable"
+    assert saved["capabilities"]["validated_ru"] is False
 
 
 def test_gigaam_longform_is_selected_above_thirty_seconds_and_keeps_source_times(

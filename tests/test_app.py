@@ -1080,6 +1080,9 @@ def test_word_prominence_has_a_value_per_trusted_word_and_leaves_the_transcript_
     ]
     assert all(isinstance(v["value"], float) and v["reason"] is None for v in entry["value"])
     assert entry["validation"]["decision"] == "docs/decisions/0037-word-prominence-rupro.md"
+    assert "engine" not in raw
+    assert entry["settings"]["word_time_source"] == "faster-whisper"
+    assert word_prominence(json.loads((run.path / "result.json").read_bytes())) == [entry]
     assert prominence_limitations(result) == []
     [artifact] = [a for a in result["artifacts"] if a["id"] == "transcript-raw"]
     assert artifact["sha256"] == sha256_of(raw_path)
@@ -1092,6 +1095,7 @@ def test_word_prominence_has_a_value_per_trusted_word_and_leaves_the_transcript_
         text = (run.path / name).read_text(encoding="utf-8")
         assert "Мама" not in text and "мыла" not in text, name
     markdown = (run.path / "report.md").read_text(encoding="utf-8")
+    assert entry["validation"]["decision"] in markdown
     assert (
         f"- `word_prominence`: индекс наличия pitch accent у {len(words)} слов из {len(words)} "
         "в 1 сегментах ASR; без значения — 0." in markdown
@@ -1142,6 +1146,8 @@ def test_with_asr_unavailable_there_is_no_word_prominence_and_measurements_keep_
     assert limitation.startswith("word_prominence не посчитан: этап asr unavailable: ")
     assert not (analysis.run.path / "asr" / "raw.json").exists()
     assert limitation in report.compact(result)["limitations"]
+    assert limitation in (analysis.run.path / "report.md").read_text(encoding="utf-8")
+    assert word_prominence(json.loads((analysis.run.path / "result.json").read_bytes())) == []
     assert not any(root in limitation.casefold() for root in WORD_ROOTS)
 
 
