@@ -880,7 +880,7 @@ RESULT_SCHEMA_RULES = {
 }
 # Ключевые слова, которые сами не нарушаются: ссылки, вложенные схемы и аннотации.
 STRUCTURAL_KEYWORDS = {"$schema", "$id", "$ref", "$defs", "title", "description"}
-STRUCTURAL_KEYWORDS |= {"properties", "items"}
+STRUCTURAL_KEYWORDS |= {"properties", "items", "if", "then", "else"}
 
 
 def schema_keywords(node: object) -> set[str]:

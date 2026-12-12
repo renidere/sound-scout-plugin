@@ -108,6 +108,17 @@ _BASIS_LEADS = {
     "human_verified": "Человеческая разметка",
 }
 _ASSESSMENT_LABELS = {"diction": "дикция", "prosody": "просодия", "content": "содержание"}
+_GIGAAM_CANDIDATE_KINDS = {
+    "repetition": "возможный повтор",
+    "self_correction": "возможная самокоррекция",
+}
+_GIGAAM_CANDIDATE_REASONS = {
+    "asr_not_completed": "этап ASR не завершён",
+    "missing_dual_output": "нет одного или обоих выходов GigaAM",
+    "unusable_dual_output": "выходы GigaAM непригодны для сопоставления",
+    "work_limit": "превышен предел числа сегментов и слов",
+    "deadline": "истёк лимит времени",
+}
 
 
 class ReportError(Exception):
@@ -125,6 +136,11 @@ def write(run: Run, result: dict, *, config: Config) -> dict:
     if result["run_id"] != run.run_id:
         raise ReportError(f"result belongs to run {result['run_id']!r}, not {run.run_id!r}")
     document = _private_values_removed(result, _private_values(run, config))
+    if "gigaam_candidates" in result["transcript"]:
+        # Здесь только проверенные константы, индексы и времена.
+        document["transcript"]["gigaam_candidates"] = copy.deepcopy(
+            result["transcript"]["gigaam_candidates"]
+        )
     document["artifacts"] = [a for a in document["artifacts"] if a["kind"] not in _REPORT_KINDS] + [
         _report_artifact(kind, name) for kind, name in _REPORT_KINDS.items()
     ]
@@ -321,6 +337,9 @@ def render(result: dict) -> str:
         f"- {_span(s)}: признаки " + ", ".join(f"`{signal}`" for signal in s["signals"]) + "."
         for s in result["transcript"]["suspect_segments"]
     ]
+    candidates = result["transcript"].get("gigaam_candidates")
+    if candidates is not None:
+        lines += _gigaam_candidate_lines(candidates)
     lines += ["", f"## Наблюдения ({len(result['findings'])})", ""]
     if not result["findings"]:
         lines.append("Наблюдений нет. Это не значит «всё хорошо» за пределами охвата и оценки.")
@@ -394,6 +413,20 @@ def render(result: dict) -> str:
         f"- `{a['id']}` ({a['kind']}): [`{a['path']}`]({a['path']})" for a in result["artifacts"]
     ]
     return "\n".join(lines) + "\n"
+
+
+def _gigaam_candidate_lines(candidates: dict) -> list[str]:
+    lines = ["", "### Кандидаты GigaAM для прослушивания", ""]
+    if candidates["status"] == "unavailable":
+        reason = candidates["reason"]
+        return lines + [f"Кандидаты недоступны: {_GIGAAM_CANDIDATE_REASONS[reason]} (`{reason}`)."]
+    if not candidates["items"]:
+        return lines + ["Совпадений по правилу нет."]
+    lines.append("Источник — транскрипт ASR. Проверьте эти интервалы по записи.")
+    lines += [
+        f"- {_span(item)}: {_GIGAAM_CANDIDATE_KINDS[item['kind']]}." for item in candidates["items"]
+    ]
+    return lines
 
 
 _RATE_REASONS = {

@@ -28,7 +28,18 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from sound_scout import acoustics, app, channels, doctor, findings, proc, report, review, runs
+from sound_scout import (
+    acoustics,
+    app,
+    channels,
+    doctor,
+    findings,
+    proc,
+    report,
+    review,
+    runs,
+    schema,
+)
 from sound_scout.app import AnalyzeRequest, Busy, CancelToken, RunIncomplete, analyze
 from sound_scout.config import Asr, Budgets, Config
 from sound_scout.review import BackendDescription, RawReviewResponse, ReviewRequest
@@ -1074,6 +1085,7 @@ def test_whisper_saves_rates_from_valid_words_despite_bad_word_times(tmp_path, m
     saved = json.loads((analysis.run.path / "result.json").read_bytes())
     findings.validate(saved, run=analysis.run)
     assert len(model.calls) == 1
+    assert "gigaam_candidates" not in saved["transcript"]
     raw = json.loads((analysis.run.path / "asr/raw.json").read_bytes())
     assert raw["segments"][0]["words"][1]["end"] == end
     [prominence] = word_prominence(saved)
@@ -1089,7 +1101,14 @@ def test_whisper_saves_rates_from_valid_words_despite_bad_word_times(tmp_path, m
     assert recording["word_count"] == fragment["word_count"] == 2
     assert recording["speech_wpm"] == 80 and recording["articulation_wpm"] == 240
     assert fragment["speech_wpm"] == fragment["articulation_wpm"] == 240
-    assert "Пропущено слов" in (analysis.run.path / "report.md").read_text(encoding="utf-8")
+    markdown = (analysis.run.path / "report.md").read_text(encoding="utf-8")
+    assert "Пропущено слов" in markdown
+    assert "Кандидаты GigaAM для прослушивания" not in markdown
+    saved["transcript"]["gigaam_candidates"] = {"status": "completed", "reason": None, "items": []}
+    with pytest.raises(
+        schema.ResultValidationError, match="transcript-raw must be a GigaAM transcript"
+    ):
+        findings.validate(saved, run=analysis.run)
 
 
 def test_word_prominence_has_a_value_per_trusted_word_and_leaves_the_transcript_as_it_is(

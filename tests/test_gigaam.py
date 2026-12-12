@@ -1,5 +1,6 @@
 """GigaAM adapter contracts. The fake subprocess proves no model capability."""
 
+import copy
 import dataclasses
 import hashlib
 import json
@@ -16,9 +17,23 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from sound_scout import app, asr, doctor, findings, gigaam, gigaam_worker, proc, smoke
+from sound_scout import (
+    app,
+    asr,
+    doctor,
+    findings,
+    gigaam,
+    gigaam_candidates,
+    gigaam_worker,
+    proc,
+    report,
+    schema,
+    smoke,
+)
 from sound_scout.config import Asr, Config
 from sound_scout.runs import RequestMismatch, open_run
+from tests.test_gigaam_candidates import output as candidate_output
+from tests.test_gigaam_candidates import segment as candidate_segment
 from tests.test_ingest import write_wav
 from tests.test_prominence import utterance
 
@@ -1022,3 +1037,321 @@ def test_engine_routing_uses_gigaam_success_and_error_paths(
     assert failed["entry"]["status"] == "failed"
     assert failed["errors"][0]["code"] == app.INTERNAL_ERROR
     assert "worker failed" in failed["entry"]["reason"]
+
+
+@pytest.fixture
+def candidate_run(gigaam_config, fake_process, monkeypatch, in_process):
+    raw_segments = [
+        candidate_segment("мы уже уже готовы", start=1),
+        candidate_segment("берём синий вернее красный образец", start=31),
+    ]
+    e2e_segments = [
+        candidate_segment("Мы уже готовы.", start=1, slots=[0, 2, 3]),
+        candidate_segment("Берем синий, вернее красный образец.", start=31),
+    ]
+    outputs = {"raw": candidate_output(*raw_segments), "e2e": candidate_output(*e2e_segments)}
+    wav = write_wav(gigaam_config.allowed_roots[0] / "test.wav", np.full(33 * 16000, 1000), 16000)
+    monkeypatch.setattr(sys.modules[__name__], "fake_outputs", lambda _: outputs)
+    monkeypatch.setattr(asr.acoustics, "speech_activity", lambda *_: [{"start": 0.0, "end": 33.0}])
+    return app.AnalyzeRequest(str(wav), "candidates", ("content",)), outputs
+
+
+def test_gigaam_saves_transcript_candidates_and_russian_playback_cues(
+    gigaam_config, candidate_run, monkeypatch
+):
+    request, outputs = candidate_run
+    monkeypatch.setattr(report.getpass, "getuser", lambda: "words")
+    analysis = app.analyze(request, gigaam_config)
+    run = analysis.run
+    saved = json.loads((run.path / "result.json").read_bytes())
+    assert saved == analysis.result
+    findings.validate(saved, run=run)
+    assert "gigaam_candidates" not in json.dumps(report.compact(saved))
+
+    raw_path = run.path / "asr/raw.json"
+    raw_bytes = raw_path.read_bytes()
+    raw = json.loads(raw_bytes)
+    assert stat.S_IMODE(raw_path.stat().st_mode) == 0o400
+    assert raw["run_id"] == saved["run_id"] == run.run_id
+    assert raw["inference"]["method"] == "transcribe_longform"
+    assert raw["audio"]["timescale"] == "source"
+    assert raw["segments"] == raw["outputs"]["e2e"]["segments"]
+    assert "gigaam_candidates" not in raw
+    for head, output in outputs.items():
+        assert raw["outputs"][head]["text"] == output["text"]
+        assert [s["words"] for s in raw["outputs"][head]["segments"]] == [
+            s["words"] for s in output["segments"]
+        ]
+    assert saved["transcript"]["raw"] == {"artifact_ref": "transcript-raw"}
+    [artifact] = [a for a in saved["artifacts"] if a["id"] == "transcript-raw"]
+    assert artifact["path"] == "asr/raw.json"
+    assert artifact["sha256"] == hashlib.sha256(raw_bytes).hexdigest()
+
+    candidates = saved["transcript"]["gigaam_candidates"]
+    record = json.loads((run.path / "work/stage-asr.json").read_bytes())
+    assert app.CHECKPOINT not in record
+    assert record["fragment"]["gigaam_candidates"] == candidates
+    assert candidates == gigaam_candidates.detect(raw, 33)
+    assert candidates["status"] == "completed" and candidates["reason"] is None
+    repeated, corrected = candidates["items"]
+    assert (repeated["kind"], repeated["start"], repeated["end"]) == ("repetition", 1.25, 1.75)
+    assert repeated["raw_words"] == [f"$.outputs.raw.segments[0].words[{i}]" for i in (1, 2)]
+    assert repeated["e2e_words"] == ["$.outputs.e2e.segments[0].words[1]"]
+    assert (corrected["kind"], corrected["start"], corrected["end"]) == (
+        "self_correction",
+        31.25,
+        32.0,
+    )
+    assert corrected["raw_words"] == [f"$.outputs.raw.segments[1].words[{i}]" for i in (1, 2, 3)]
+    assert corrected["e2e_words"] == [f"$.outputs.e2e.segments[1].words[{i}]" for i in (1, 2, 3)]
+    assert all(
+        c["evidence_basis"] == "transcript" and c["certainty"] == "uncertain"
+        for c in (repeated, corrected)
+    )
+    assert saved["findings"] == saved["unlocalized"] == saved["transcript"]["corrections"] == []
+    assert saved["assessment_status"]["diction"]["status"] == "not_assessed"
+    assert not (run.path / asr.TRANSCRIPT_DIR_NAME / asr.CORRECTED_FILE_NAME).exists()
+    assert not (run.path / "clips").exists()
+    markdown = (run.path / "report.md").read_text(encoding="utf-8")
+    transcription = markdown.split("## Транскрипт")[1].split("\n## Наблюдения")[0]
+    assert "### Кандидаты GigaAM для прослушивания" in transcription
+    assert "1.25–1.75 с: возможный повтор" in transcription
+    assert "31.25–32.00 с: возможная самокоррекция" in transcription
+    assert "синий" not in transcription and report.AUDIO_MODEL_PHRASE not in markdown
+    assert app.analyze(request, gigaam_config).reused
+    assert raw_path.read_bytes() == raw_bytes
+
+
+def test_gigaam_candidate_validation_checks_hashed_trusted_words_and_accepts_legacy_output(
+    gigaam_config, candidate_run
+):
+    request, _ = candidate_run
+    analysis = app.analyze(request, gigaam_config)
+    result, run = analysis.result, analysis.run
+    legacy = copy.deepcopy(result)
+    del legacy["transcript"]["gigaam_candidates"]
+    findings.validate(legacy, run=run)
+
+    failed_asr = copy.deepcopy(result)
+    failed_asr["status"] = "partial"
+    failed_asr["stages"]["asr"].update(status="failed", reason="ASR failed")
+    failed_asr["transcript"]["raw"] = None
+    with pytest.raises(
+        schema.ResultValidationError, match="requires completed asr and a transcript-raw"
+    ):
+        schema.validate(failed_asr)
+
+    completed_asr = copy.deepcopy(result)
+    completed_asr["transcript"]["gigaam_candidates"] = gigaam_candidates.unavailable(
+        "asr_not_completed"
+    )
+    with pytest.raises(
+        schema.ResultValidationError, match="asr_not_completed requires no completed asr"
+    ):
+        schema.validate(completed_asr)
+
+    wrong_order = copy.deepcopy(result)
+    wrong_order["transcript"]["gigaam_candidates"]["items"].reverse()
+    with pytest.raises(
+        schema.ResultValidationError, match="must follow source time and original index order"
+    ):
+        findings.validate(wrong_order, run=run)
+
+    candidates = result["transcript"]["gigaam_candidates"]
+    repeated = candidates["items"][0]
+    with pytest.raises(schema.ResultValidationError, match=r"\.e2e_words\[0\]"):
+        invalid = copy.deepcopy(result)
+        invalid["transcript"]["gigaam_candidates"]["items"][0]["e2e_words"] = repeated["raw_words"][
+            :1
+        ]
+        schema.validate(invalid)
+    with pytest.raises(schema.ResultValidationError, match="interval does not match"):
+        end = repeated["end"]
+        repeated["end"] = end + 0.1
+        findings.validate(result, run=run)
+    repeated["end"] = end
+    with pytest.raises(schema.ResultValidationError, match="consecutive trusted words"):
+        pointer = repeated["e2e_words"][0]
+        repeated["e2e_words"][0] = "$.outputs.e2e.segments[0].words[9]"
+        findings.validate(result, run=run)
+    repeated["e2e_words"][0] = pointer
+
+    raw_path = run.path / "asr/raw.json"
+    wrong_file = copy.deepcopy(result)
+    (run.path / "asr/copied.json").write_bytes(raw_path.read_bytes())
+    [artifact] = [a for a in wrong_file["artifacts"] if a["id"] == "transcript-raw"]
+    artifact["path"] = "asr/copied.json"
+    with pytest.raises(schema.ResultValidationError, match="must point to asr/raw.json"):
+        findings.validate(wrong_file, run=run)
+
+    raw = json.loads(raw_path.read_bytes())
+    raw["outputs"]["raw"]["segments"][0]["suspect_hallucination"] = True
+    changed = json.dumps(raw).encode("utf-8")
+    raw_path.chmod(0o600)
+    raw_path.write_bytes(changed)
+    with pytest.raises(schema.ResultValidationError, match="sha256 does not match"):
+        findings.validate(result, run=run)
+    next(a for a in result["artifacts"] if a["id"] == "transcript-raw")["sha256"] = hashlib.sha256(
+        changed
+    ).hexdigest()
+    with pytest.raises(schema.ResultValidationError, match="consecutive trusted words"):
+        findings.validate(result, run=run)
+
+
+@pytest.mark.parametrize(
+    ("raw", "e2e", "speech", "suspect"),
+    [
+        pytest.param("мы уже готовы", "Мы УЖЕ готовы.", (1, 3), ([], []), id="case-punctuation"),
+        pytest.param("мы видим два образца", "мы видим 2 образца", (1, 3), ([], []), id="number"),
+        pytest.param(
+            "берём синий образец", "берём красный образец", (1, 3), ([], []), id="substitution"
+        ),
+        pytest.param(None, None, (2, 3), ([0], []), id="raw-suspect"),
+        pytest.param(None, None, (2, 3), ([], [0]), id="e2e-suspect"),
+        pytest.param(None, None, (1, 2), ([], [1]), id="overlapping-suspect-neighbor"),
+    ],
+)
+def test_gigaam_saves_no_candidates_for_normalization_substitution_or_suspect_heads(
+    gigaam_config, candidate_run, monkeypatch, raw, e2e, speech, suspect
+):
+    request, outputs = candidate_run
+    if raw is not None:
+        outputs.update(
+            raw=candidate_output(candidate_segment(raw, start=1)),
+            e2e=candidate_output(candidate_segment(e2e, start=1)),
+        )
+    else:
+        raw_segment = outputs["raw"]["segments"][0]
+        e2e_segment = outputs["e2e"]["segments"][0]
+        outputs.update(raw=candidate_output(raw_segment), e2e=candidate_output(e2e_segment))
+        if suspect == ([0], []):
+            e2e_segment["end"] = 3
+        else:
+            raw_segment["end"] = 3
+        if suspect == ([], [1]):
+            outputs["e2e"] = candidate_output(e2e_segment, candidate_segment("дальше", start=2))
+    monkeypatch.setattr(
+        asr.acoustics, "speech_activity", lambda *_: [{"start": speech[0], "end": speech[1]}]
+    )
+    run = app.analyze(request, gigaam_config).run
+    raw_document = json.loads((run.path / "asr/raw.json").read_bytes())
+    for head, expected in zip(("raw", "e2e"), suspect, strict=True):
+        flagged = [
+            i
+            for i, segment in enumerate(raw_document["outputs"][head]["segments"])
+            if segment[asr.SUSPECT_HALLUCINATION]
+        ]
+        assert flagged == expected
+    saved = json.loads((run.path / "result.json").read_bytes())
+    assert saved["transcript"]["gigaam_candidates"] == {
+        "status": "completed",
+        "reason": None,
+        "items": [],
+    }
+
+
+@pytest.mark.parametrize(
+    ("mode", "status", "reason"),
+    [
+        ("empty", "completed", None),
+        ("failed_asr", "unavailable", "asr_not_completed"),
+        ("legacy_single_head", "unavailable", "missing_dual_output"),
+        ("invalid_order", "unavailable", "unusable_dual_output"),
+        ("too_many_words", "unavailable", "work_limit"),
+        ("expired_rule", "unavailable", "deadline"),
+        ("hard_deadline", "unavailable", "deadline"),
+        ("cancelled", "unavailable", "asr_not_completed"),
+    ],
+)
+def test_gigaam_candidate_status_survives_asr_checkpoint_and_assembly(
+    gigaam_config, candidate_run, monkeypatch, mode, status, reason
+):
+    request, outputs = candidate_run
+    if mode == "empty":
+        outputs.update(raw=candidate_output(), e2e=candidate_output())
+    elif mode == "failed_asr":
+        outputs.pop("raw")
+    elif mode == "legacy_single_head":
+        # A controlled older ASR snapshot; the current worker requires both heads.
+        monkeypatch.setattr(gigaam, "_outputs", lambda value, _: {"e2e": value["e2e"]})
+    elif mode == "invalid_order":
+        outputs["raw"]["segments"].reverse()
+    elif mode == "too_many_words":
+        outputs["raw"]["segments"][0]["words"] *= gigaam_candidates.MAX_RECORDS // 4
+    elif mode == "expired_rule":
+        monkeypatch.setattr(
+            gigaam_candidates, "time", SimpleNamespace(monotonic=lambda: float("inf"))
+        )
+    else:
+
+        def stop(*args, **kwargs):
+            raise app.WorkerStopped
+
+        def execute(request, config, run, backend, identity, cancel, deadline):
+            with pytest.raises(app.WorkerStopped):
+                app._run_stages(request, config, run, backend, identity, deadline)
+            code = app.DEADLINE_EXCEEDED if mode == "hard_deadline" else app.CANCELLED
+            return app._Interruption(code, "worker stopped")
+
+        monkeypatch.setattr(gigaam_candidates, "detect", stop)
+        monkeypatch.setattr(app, "_execute", execute)
+    analysis = app.analyze(request, gigaam_config)
+    saved = json.loads((analysis.run.path / "result.json").read_bytes())
+    assert saved["transcript"]["gigaam_candidates"] == {
+        "status": status,
+        "reason": reason,
+        "items": [],
+    }
+    asr_completed = reason != "asr_not_completed"
+    assert (saved["stages"]["asr"]["status"] == "completed") is asr_completed
+    assert (saved["transcript"]["raw"] is not None) is asr_completed
+    assert saved["status"] == (
+        "partial" if reason in ("asr_not_completed", "deadline") else "complete"
+    )
+    if reason == "deadline":
+        assert saved["assessment_status"]["content"]["status"] == "assessed"
+        assert saved["transcript"]["raw"] == {"artifact_ref": "transcript-raw"}
+        [artifact] = [a for a in saved["artifacts"] if a["id"] == "transcript-raw"]
+        raw_bytes = (analysis.run.path / artifact["path"]).read_bytes()
+        assert artifact["sha256"] == hashlib.sha256(raw_bytes).hexdigest()
+        assert set(json.loads(raw_bytes)["outputs"]) == {"raw", "e2e"}
+        findings.validate(saved, run=analysis.run)
+        with pytest.raises(
+            schema.ResultValidationError,
+            match="status 'complete' excludes a GigaAM candidate deadline",
+        ):
+            schema.validate({**saved, "status": "complete"})
+    elif mode == "cancelled":
+        assert all(a["id"] != "transcript-raw" for a in saved["artifacts"])
+    if mode in ("empty", "legacy_single_head"):
+        stored = json.loads((analysis.run.path / "asr/raw.json").read_bytes())["outputs"]
+        if mode == "empty":
+            assert stored == {"raw": candidate_output(), "e2e": candidate_output()}
+        else:
+            assert set(stored) == {"e2e"}
+    markdown = (analysis.run.path / "report.md").read_text(encoding="utf-8")
+    if reason is None:
+        assert "Совпадений по правилу нет." in markdown
+    else:
+        assert "Кандидаты недоступны" in markdown and f"`{reason}`" in markdown
+    if mode in ("hard_deadline", "cancelled"):
+        assert (analysis.run.path / "asr/raw.json").is_file()
+        record = json.loads((analysis.run.path / "work/stage-asr.json").read_bytes())
+        assert record[app.CHECKPOINT]
+        interruption_code = app.DEADLINE_EXCEEDED if mode == "hard_deadline" else app.CANCELLED
+        assert [(err["stage"], err["code"]) for err in saved["errors"]] == [
+            ("asr", interruption_code)
+        ]
+    elif asr_completed:
+        assert not saved["errors"]
+
+
+def test_gigaam_candidates_are_absent_when_content_is_not_requested(gigaam_config, candidate_run):
+    request, _ = candidate_run
+    run = app.analyze(dataclasses.replace(request, layers=("sound",)), gigaam_config).run
+    saved = json.loads((run.path / "result.json").read_bytes())
+    assert saved["stages"]["asr"]["requested"] is False
+    assert "gigaam_candidates" not in saved["transcript"]
+    assert "Кандидаты GigaAM для прослушивания" not in (run.path / "report.md").read_text(
+        encoding="utf-8"
+    )

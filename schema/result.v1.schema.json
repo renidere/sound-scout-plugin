@@ -175,7 +175,8 @@
           ]
         },
         "corrections": { "type": "array", "items": { "$ref": "#/$defs/correction" } },
-        "suspect_segments": { "type": "array", "items": { "$ref": "#/$defs/suspect_segment" } }
+        "suspect_segments": { "type": "array", "items": { "$ref": "#/$defs/suspect_segment" } },
+        "gigaam_candidates": { "$ref": "#/$defs/gigaam_candidates" }
       }
     },
     "measurements": { "type": "array", "items": { "$ref": "#/$defs/measurement" } },
@@ -303,6 +304,64 @@
           }
         },
         "certainty": { "const": "uncertain" }
+      }
+    },
+    "gigaam_candidates": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "reason", "items"],
+      "properties": {
+        "status": { "enum": ["completed", "unavailable"] },
+        "reason": {
+          "enum": [null, "asr_not_completed", "missing_dual_output", "unusable_dual_output", "work_limit", "deadline"]
+        },
+        "items": { "type": "array", "items": { "$ref": "#/$defs/gigaam_candidate" } }
+      },
+      "if": { "properties": { "status": { "const": "completed" } } },
+      "then": { "properties": { "reason": { "const": null } } },
+      "else": {
+        "properties": { "reason": { "type": "string" }, "items": { "maxItems": 0 } }
+      }
+    },
+    "gigaam_candidate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "evidence_basis", "certainty", "start", "end", "raw_words", "e2e_words"],
+      "properties": {
+        "kind": { "enum": ["repetition", "self_correction"] },
+        "evidence_basis": { "const": "transcript" },
+        "certainty": { "const": "uncertain" },
+        "start": { "type": "number", "minimum": 0 },
+        "end": { "type": "number" },
+        "raw_words": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^\\$\\.outputs\\.raw\\.segments\\[(0|[1-9][0-9]{0,3})\\]\\.words\\[(0|[1-9][0-9]{0,3})\\](?![\\s\\S])"
+          }
+        },
+        "e2e_words": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^\\$\\.outputs\\.e2e\\.segments\\[(0|[1-9][0-9]{0,3})\\]\\.words\\[(0|[1-9][0-9]{0,3})\\](?![\\s\\S])"
+          }
+        }
+      },
+      "if": { "properties": { "kind": { "const": "repetition" } } },
+      "then": {
+        "properties": {
+          "raw_words": { "minItems": 2, "maxItems": 2 },
+          "e2e_words": { "minItems": 1, "maxItems": 1 }
+        }
+      },
+      "else": {
+        "properties": {
+          "raw_words": { "minItems": 3, "maxItems": 3 },
+          "e2e_words": { "minItems": 3, "maxItems": 3 }
+        }
       }
     },
     "correction": {

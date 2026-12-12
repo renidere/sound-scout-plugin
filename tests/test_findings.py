@@ -1012,7 +1012,9 @@ def test_a_broken_file_is_not_read_for_the_content_check(
     read: list[str] = []
     original = findings._read_json
     monkeypatch.setattr(
-        findings, "_read_json", lambda r, relative: read.append(relative) or original(r, relative)
+        findings,
+        "_read_json",
+        lambda r, relative, **kwargs: read.append(relative) or original(r, relative, **kwargs),
     )
     assert_rejected(disagreeing, "not a regular file", run)
     assert "asr/raw.json" not in read

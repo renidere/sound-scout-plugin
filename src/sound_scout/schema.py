@@ -111,6 +111,7 @@ def validation_errors(result: object) -> list[str]:
     return (
         _timecode_errors(result)
         + _suspect_segment_errors(result)
+        + _gigaam_candidate_errors(result)
         + _uniqueness_errors(result)
         + _stage_errors(result)
         + _evidence_errors(result)
@@ -194,6 +195,10 @@ def _timecode_errors(result: dict) -> list[str]:
         (f"$.transcript.corrections[{i}]", c["start"], c["end"])
         for i, c in enumerate(result["transcript"]["corrections"])
     ]
+    spans += [
+        (f"$.transcript.gigaam_candidates.items[{i}]", c["start"], c["end"])
+        for i, c in enumerate(result["transcript"].get("gigaam_candidates", {}).get("items", []))
+    ]
     errors = []
     for i, measurement in enumerate(result["measurements"]):
         if not isinstance(measurement["value"], list):
@@ -245,6 +250,25 @@ def _suspect_segment_errors(result: dict) -> list[str]:
         if item["end"] > duration:
             errors.append(f"{path}.end: exceeds source duration {duration}, got {item['end']}")
     return errors
+
+
+def _gigaam_candidate_errors(result: dict) -> list[str]:
+    transcript = result["transcript"]
+    candidates = transcript.get("gigaam_candidates")
+    if candidates is None:
+        return []
+    path = "$.transcript.gigaam_candidates"
+    stage = result["stages"]["asr"]
+    if not stage["requested"]:
+        return [f"{path}: requires a requested asr stage"]
+    if candidates["reason"] == "asr_not_completed":
+        if stage["status"] == "completed" or transcript["raw"] is not None:
+            return [f"{path}: asr_not_completed requires no completed asr or raw transcript"]
+    elif stage["status"] != "completed" or transcript["raw"] != {"artifact_ref": "transcript-raw"}:
+        return [f"{path}: requires completed asr and a transcript-raw artifact reference"]
+    if candidates["reason"] == "deadline" and result["status"] == "complete":
+        return [f"{path}: status 'complete' excludes a GigaAM candidate deadline"]
+    return []
 
 
 def _uniqueness_errors(result: dict) -> list[str]:

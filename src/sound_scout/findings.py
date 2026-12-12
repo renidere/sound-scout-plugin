@@ -21,7 +21,10 @@ the files behind the evidence: each cited artifact, the raw transcript and the p
 provenance exist as regular files inside the run with the recorded sha256, and the provenance
 names a valid response of this run, the cited clip and the backend the result claims, so a test
 double never passes for a real backend; `transcript.suspect_segments` is exactly what
-`asr.suspect_segments` makes of the run's `asr/raw.json`, so no flagged segment is dropped; and
+`asr.suspect_segments` makes of the run's `asr/raw.json`, so no flagged segment is dropped;
+`transcript.gigaam_candidates` cite consecutive trusted words of both heads in the hashed GigaAM
+`asr/raw.json`. Each interval equals the bounds of the cited words, and items follow source time
+and original index order. Finally,
 the `findings`, `unlocalized` and audio `transcript.corrections` citing a response are exactly
 what `build`'s own code makes of the stored `response.raw.txt` files on their clips' source ranges
 (duplicates of overlapping windows merged the same way), up to the placeholders `report.write`
@@ -38,7 +41,7 @@ import stat
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
-from sound_scout import asr, clips, review, schema
+from sound_scout import asr, clips, gigaam, gigaam_candidates, review, schema
 from sound_scout.config import Config
 from sound_scout.doctor import TEST_DOUBLE
 from sound_scout.runs import Run
@@ -523,7 +526,11 @@ def _run_errors(result: dict, run: Run) -> list[str]:
         errors += found
     raw_ref = result["transcript"]["raw"]
     if raw_ref is not None and raw_ref["artifact_ref"] not in broken:
-        errors += _suspect_segment_errors(result, run, artifacts[raw_ref["artifact_ref"]])
+        artifact = artifacts[raw_ref["artifact_ref"]]
+        raw = _read_json(run, artifact["path"], sha256=artifact["sha256"])
+        errors += _suspect_segment_errors(result, raw)
+        if "gigaam_candidates" in result["transcript"]:
+            errors += _gigaam_candidate_errors(result, raw, artifact)
     errors += _word_ref_errors(run, words, artifacts, broken)
     records = {}
     clip_records: set[str] = set()
@@ -730,9 +737,8 @@ def _redacted_from(expected: str, actual: str) -> bool:
     return cursor <= end and expected.endswith(last)
 
 
-def _suspect_segment_errors(result: dict, run: Run, raw_artifact: dict) -> list[str]:
+def _suspect_segment_errors(result: dict, raw: object) -> list[str]:
     """`transcript.suspect_segments` restates the flagged segments of the hashed raw file."""
-    raw = _read_json(run, raw_artifact["path"])
     try:
         expected = asr.suspect_segments(raw, result["source"]["duration_s"])
     except ValueError as error:
@@ -743,6 +749,76 @@ def _suspect_segment_errors(result: dict, run: Run, raw_artifact: dict) -> list[
             "of the raw transcript"
         ]
     return []
+
+
+def _gigaam_candidate_errors(result: dict, raw: object, artifact: dict) -> list[str]:
+    path = "$.transcript.gigaam_candidates"
+    if artifact["path"] != f"{asr.ASR_DIR_NAME}/{asr.RAW_FILE_NAME}":
+        return [f"{path}: transcript-raw must point to asr/raw.json"]
+    if not isinstance(raw, dict) or raw.get("engine") != gigaam.ENGINE:
+        return [f"{path}: transcript-raw must be a GigaAM transcript"]
+    candidates = result["transcript"]["gigaam_candidates"]
+    if candidates["status"] != "completed":
+        return []
+    outputs = raw.get("outputs")
+    if not isinstance(outputs, dict):
+        return [f"{path}: completed requires both GigaAM outputs"]
+    heads, trusted = {}, {}
+    for head in gigaam_candidates.HEADS:
+        output = outputs.get(head)
+        if not isinstance(output, dict) or not isinstance(output.get("segments"), list):
+            return [f"{path}: completed requires both GigaAM segment lists"]
+        if candidates["items"]:
+            heads[head] = output["segments"]
+            try:
+                trusted[head] = {id(segment) for segment in asr.trusted_segments(output)[0]}
+            except ValueError:
+                return [f"{path}: cannot verify trust of segments in {head}"]
+    duration_s = result["source"]["duration_s"]
+    previous = None
+    for i, item in enumerate(candidates["items"]):
+        item_path = f"{path}.items[{i}]"
+        spans, positions = [], []
+        for head in gigaam_candidates.HEADS:
+            resolved = _candidate_word_spans(
+                item[f"{head}_words"], heads[head], trusted[head], duration_s
+            )
+            if resolved is None:
+                return [f"{item_path}.{head}_words: must name consecutive trusted words in range"]
+            (segment_i, word_i), word_times = resolved
+            positions.extend((segment_i, word_i))
+            spans.extend(word_times)
+        bounds = min(s for s, _ in spans), max(e for _, e in spans)
+        if (item["start"], item["end"]) != bounds:
+            return [f"{item_path}: interval does not match the cited words"]
+        order = (item["start"], *positions)
+        if previous is not None and order <= previous:
+            return [f"{item_path}: must follow source time and original index order"]
+        previous = order
+    return []
+
+
+def _candidate_word_spans(
+    pointers: list[str], segments: list[dict], trusted: set[int], duration_s: float
+) -> tuple[tuple[int, int], list[gigaam_candidates.Span]] | None:
+    positions = [tuple(map(int, re.findall(r"\[([0-9]+)\]", pointer))) for pointer in pointers]
+    segment_i, word_i = positions[0]
+    if segment_i >= len(segments) or positions != [
+        (segment_i, word_i + i) for i in range(len(pointers))
+    ]:
+        return None
+    segment = segments[segment_i]
+    words = segment.get("words")
+    if id(segment) not in trusted or not isinstance(words, list):
+        return None
+    cited = words[word_i : word_i + len(pointers)]
+    if len(cited) != len(pointers) or not all(
+        isinstance(word, dict) and isinstance(word.get("word"), str) and word["word"].strip()
+        for word in cited
+    ):
+        return None
+    spans = gigaam_candidates.word_spans(cited, segment, duration_s)
+    return None if spans is None else ((segment_i, word_i), spans)
 
 
 def _word_refs(result: dict) -> list[tuple[str, dict]]:
@@ -849,9 +925,12 @@ def _file_sha256(run: Run, relative: str) -> str | None:
     return digest.hexdigest()
 
 
-def _read_json(run: Run, relative: str) -> object:
+def _read_json(run: Run, relative: str, *, sha256: str | None = None) -> object:
     try:
-        return json.loads((run.path / relative).read_text(encoding="utf-8"))
+        raw = (run.path / relative).read_bytes()
+        if sha256 is not None and hashlib.sha256(raw).hexdigest() != sha256:
+            return None
+        return json.loads(raw.decode("utf-8"))
     except (OSError, ValueError):
         return None
 

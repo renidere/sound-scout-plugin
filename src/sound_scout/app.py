@@ -89,6 +89,7 @@ from sound_scout import (
     doctor,
     findings,
     gigaam,
+    gigaam_candidates,
     guard,
     ingest,
     paths,
@@ -752,6 +753,7 @@ def _asr_stage(
 ) -> dict:
     stage = _Stage("asr")
     assert prepared.mono16k is not None
+    denied = len(guard.denied_events())
     try:
         with stage.step("transcribe"):
             if config.asr.engine == gigaam.ENGINE:
@@ -791,6 +793,15 @@ def _asr_stage(
             if item["pattern"] not in in_segments
         ]
         stage.fragment["suspicious_content"] = found
+        if config.asr.engine == gigaam.ENGINE and len(guard.denied_events()) == denied:
+            if deadline is not None:
+                # Сохраняем завершённый ASR, если жёсткий deadline прервёт поиск кандидатов.
+                stage.fragment["gigaam_candidates"] = gigaam_candidates.unavailable("deadline")
+                _write_record(run, config, {**stage.done("completed", None), CHECKPOINT: True})
+            with stage.step("gigaam_candidates"):
+                stage.fragment["gigaam_candidates"] = gigaam_candidates.detect(
+                    transcription.raw, prepared.source.duration_s, deadline=deadline
+                )
     elif transcription.status == "failed":
         stage.error(ASR_FAILED, transcription.reason or ASR_FAILED)
     return stage.done(transcription.status, transcription.reason)
@@ -978,10 +989,19 @@ def _assemble(
         (review.MODEL_UNCERTAINTY, "model_uncertainties"),
     ):
         limitations += [prefix + text for text in review_fragment.get(key, [])]
+    candidates = None
+    if config.asr.engine == gigaam.ENGINE and "content" in request.layers:
+        candidates = (
+            fragments["asr"]["gigaam_candidates"]
+            if completed["asr"]
+            else gigaam_candidates.unavailable("asr_not_completed")
+        )
     if not completed["prepare"]:
         status = "failed"
-    elif all(completed[name] for name, stage in stages.items() if stage["requested"]) and (
-        not unreviewed
+    elif (
+        all(completed[name] for name, stage in stages.items() if stage["requested"])
+        and not unreviewed
+        and (candidates is None or candidates["reason"] != "deadline")
     ):
         status = "complete"
     else:
@@ -1046,6 +1066,8 @@ def _assemble(
         "cost": report.cost(),
         "unlocalized": built["unlocalized"] if built else [],
     }
+    if candidates is not None:
+        document["transcript"]["gigaam_candidates"] = candidates
     stages["report"] = {
         "requested": True,
         "status": "completed",
@@ -1061,9 +1083,8 @@ def _stages(
 ) -> tuple[dict[str, dict], list[dict]]:
     """The contract entry of each worker stage and the errors; the cut-off one is interrupted.
 
-    The cut-off stage may have left a checkpoint (`audio_review` after each window): it stays
-    `completed` with the interruption as its reason when the windows it kept reviewed anything,
-    so their findings and coverage reach the result and the rest is `coverage.unreviewed`."""
+    The cut-off stage may have left a checkpoint. Preserve reviewed windows, or preserve GigaAM
+    ASR when its candidate calculation hits the hard deadline."""
     requested = {"prepare": True} | {
         stage: layer in layers for layer, stage in LAYER_STAGES.items()
     }
@@ -1082,6 +1103,8 @@ def _stages(
                 interruption = _Interruption(INTERNAL_ERROR, "worker ended without a stage record")
             cut_off = interruption.reason
             kept = record is not None and record["entry"]["status"] == "completed"
+            if name == "asr" and interruption.code != DEADLINE_EXCEEDED:
+                kept = False
             stages[name] = _entry(True, "completed" if kept else "failed", cut_off)
             errors += record["errors"] if record is not None else []
             errors.append({"stage": name, "code": interruption.code, "message": cut_off})
