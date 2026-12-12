@@ -16,6 +16,7 @@ import stat
 import threading
 import time
 from collections.abc import Callable, Mapping
+from itertools import pairwise
 from pathlib import Path
 
 import numpy as np
@@ -33,6 +34,18 @@ WORKER = Path(__file__).with_name("gigaam_worker.py")
 MAX_OUTPUT_BYTES = gigaam_worker.MAX_OUTPUT_BYTES
 AUDIO_FILE = gigaam_worker.AUDIO_FILE
 REQUEST_FILE = gigaam_worker.REQUEST_FILE
+VAD_REASONS = {
+    "missing": "Нет файла весов GigaAM VAD (vad.ckpt)",
+    "unreadable": "Не удалось прочитать vad.ckpt",
+    "invalid": "Размер или SHA-256 файла vad.ckpt не совпадает с эталоном",
+    "changed": "После проверки изменились веса или настройки GigaAM VAD",
+    "deadline": "Недостаточно времени для расчёта GigaAM VAD до завершения запроса",
+    "step": "Шаг GigaAM VAD отличается от 40 мс",
+    "probabilities": "GigaAM VAD не вернул корректные вероятности речи",
+    "intervals": "GigaAM VAD вернул некорректные интервалы речи",
+    "failed": "Сбой загрузки или расчёта GigaAM VAD",
+    "response": "Нет корректного ответа GigaAM VAD",
+}
 IDENTITY_OUTPUT_BYTES = 64 * 1024
 IDENTITY_TIMEOUT_SECONDS = 30
 _REVISION = re.compile(r"[0-9a-f]{40}")
@@ -222,8 +235,65 @@ def _hallucination_rule() -> dict[str, object]:
     }
 
 
-def transcribe(mono16k: np.ndarray, run: Run, config: Config):
-    """Transcribe the prepared source signal and write the standard immutable ASR artifacts."""
+def vad_identity(config: Config) -> dict:
+    identity, _ = gigaam_worker.vad_checkpoint(_configured_path(config.asr.gigaam_model_dir))
+    return identity
+
+
+def _record_vad(vad: dict, response: object, duration_s: float) -> None:
+    if isinstance(response, dict):
+        error = response.get("error")
+        if response.keys() == {"error"} and isinstance(error, str) and error in VAD_REASONS:
+            vad["error"] = error
+            return
+        if vad["error"] is None and response.keys() == {"spans"}:
+            if gigaam_worker.valid_spans(response["spans"], duration_s):
+                vad["spans"] = response["spans"]
+            else:
+                vad["error"] = "intervals"
+            return
+    vad["error"] = vad["error"] or "response"
+
+
+def pause_measurement(vad: dict, duration_s: float) -> dict:
+    reason = VAD_REASONS.get(vad["error"])
+    gaps = None
+    if "spans" not in vad:
+        reason = reason or "Этап ASR не вернул результат GigaAM VAD"
+    elif reason is None:
+        gaps = [
+            {"start": end, "end": start}
+            for (_, end), (start, _) in pairwise(vad["spans"])
+            if end < start
+        ]
+        if gaps and gaps[-1]["end"] > duration_s:
+            reason, gaps = VAD_REASONS["intervals"], None
+    return {
+        "name": "pause_spans",
+        "value": gaps,
+        "unit": "s",
+        "method": "gigaam_vad",
+        "settings": vad["settings"],
+        "limitations": [
+            "GigaAM VAD: границы разрывов между интервалами речи приблизительны.",
+            "Точность на естественных паузах не проверена. Разрыв не доказывает дефект речи.",
+        ],
+        "reason": reason,
+    }
+
+
+def transcribe(
+    mono16k: np.ndarray,
+    run: Run,
+    config: Config,
+    vad: dict | None = None,
+    deadline: float | None = None,
+):
+    """Transcribe the prepared source signal and write the standard immutable ASR artifacts.
+
+    With a VAD request, update the caller's `vad` dict in place with `spans` or `error`
+    from the worker. The raw transcript never includes this measurement.
+    """
     from sound_scout import acoustics, asr, doctor
 
     started = time.monotonic()
@@ -256,6 +326,13 @@ def transcribe(mono16k: np.ndarray, run: Run, config: Config):
     audio_buffer = io.BytesIO()
     np.save(audio_buffer, mono16k, allow_pickle=False)
     request = {"duration_s": duration_s, "speech_spans": speech_spans}
+    if vad is not None:
+        request["gigaam_vad"] = vad
+        if deadline is None:
+            deadline = started + config.budgets.worker_deadline_seconds
+        if config.asr.gigaam_device == "cuda":
+            deadline = min(deadline, started + gigaam_worker.RESIDENT_REQUEST_SECONDS)
+        request["vad_deadline"] = deadline - gigaam_worker.ASR_RETURN_RESERVE_SECONDS
     try:
         asr._write_files(
             asr_dir,
@@ -291,6 +368,8 @@ def transcribe(mono16k: np.ndarray, run: Run, config: Config):
         for path in (audio_path, request_path, audio_path.with_suffix(".wav")):
             with contextlib.suppress(OSError):
                 path.unlink()
+    if vad is not None:
+        _record_vad(vad, document.get("gigaam_vad"), duration_s)
     for output in outputs.values():
         output["segments"] = asr.flag_segments(output["segments"], mono16k, speech_spans)
     segments = outputs["e2e"]["segments"]

@@ -280,9 +280,7 @@ def analyze(
                 "it is not run again, use a new request_id"
             )
         try:
-            interruption = _execute(
-                request, config, run, backend, preflight.audio_sha256, cancel, deadline
-            )
+            interruption = _execute(request, config, run, backend, identity, cancel, deadline)
         except CodeChanged:
             runs.discard_run(run)
             raise
@@ -361,9 +359,12 @@ def _identity(
             "limits": dict(description.limits),
             "windows": {"overlap_s": review.WINDOW_OVERLAP_S, "pad_ms": review.WINDOW_PAD_MS},
         }
+    model = {"asr": asr_identity, "backend": backend}
+    if config.asr.engine == gigaam.ENGINE and {"content", "measurements"} <= set(request.layers):
+        model["gigaam_vad"] = gigaam.vad_identity(config)
     return {
         "audio": preflight.audio_sha256,
-        "model": {"asr": asr_identity, "backend": backend},
+        "model": model,
         "preprocessing": {
             "channels": channels.TRANSFORMATION_NAME,
             "resample": prepare.RESAMPLER_SETTINGS,
@@ -417,7 +418,7 @@ def _execute(
     config: Config,
     run: runs.Run,
     backend: review.AudioBackend | None,
-    audio_sha256: str,
+    identity: dict,
     cancel: CancelToken | None,
     deadline: float,
 ) -> _Interruption | None:
@@ -427,7 +428,7 @@ def _execute(
     deadline_seconds = config.budgets.worker_deadline_seconds
     if time.monotonic() >= deadline:
         return _Interruption(DEADLINE_EXCEEDED, f"прерван: deadline {deadline_seconds} с")
-    process = _start_worker(request, config, run, backend, audio_sha256)
+    process = _start_worker(request, config, run, backend, identity, deadline)
     try:
         while process.exitcode is None:
             process.join(POLL_SECONDS)
@@ -451,7 +452,8 @@ def _start_worker(
     config: Config,
     run: runs.Run,
     backend: review.AudioBackend | None,
-    audio_sha256: str,
+    identity: dict,
+    deadline: float,
 ) -> BaseProcess:
     # spawn, not fork: forking a threaded process (the MCP server) is unsafe.
     context = multiprocessing.get_context("spawn")
@@ -463,7 +465,7 @@ def _start_worker(
         target=_work,
         args=(
             LOADED_CODE,
-            pickle.dumps((request, config, run, backend, audio_sha256, os.getpid())),
+            pickle.dumps((request, config, run, backend, identity, deadline, os.getpid())),
             channel,
         ),
         name="sound-scout-worker",
@@ -492,7 +494,7 @@ def _work(expected_code: str | None, payload: bytes, channel: socket.socket | No
     only after the check, so a change to them or their classes is still `code_changed`."""
     if LOADED_CODE is None or expected_code != LOADED_CODE:
         raise SystemExit(CODE_CHANGED_EXIT)
-    request, config, run, backend, audio_sha256, parent_pid = pickle.loads(payload)
+    request, config, run, backend, identity, deadline, parent_pid = pickle.loads(payload)
     proc.die_with_parent(parent_pid)
     os.dup2(2, 1)
     sys.stdout = sys.stderr
@@ -502,7 +504,7 @@ def _work(expected_code: str | None, payload: bytes, channel: socket.socket | No
         os.dup2(channel.fileno(), 0, inheritable=False)
         channel.close()
     try:
-        _run_stages(request, config, run, backend, audio_sha256)
+        _run_stages(request, config, run, backend, identity, deadline)
     except WorkerStopped:
         raise SystemExit(128 + signal.SIGTERM) from None
 
@@ -588,12 +590,15 @@ def _run_stages(
     config: Config,
     run: runs.Run,
     backend: review.AudioBackend | None,
-    audio_sha256: str,
+    identity: dict,
+    deadline: float | None = None,
 ) -> None:
     requested = {LAYER_STAGES[layer] for layer in request.layers}
     denied = len(guard.denied_events())
     _mark_current(run, config, "prepare")
-    prepared, record = _prepare_stage(request.path, run, config, audio_sha256, "asr" in requested)
+    prepared, record = _prepare_stage(
+        request.path, run, config, identity["audio"], "asr" in requested
+    )
     record = _with_denials(record, guard.denied_events()[denied:])
     if record["entry"]["status"] != "completed":
         prepared = None
@@ -610,7 +615,9 @@ def _run_stages(
         elif name == "acoustics":
             record = _acoustics_stage(prepared, run, asr_record)
         elif name == "asr":
-            record = _asr_stage(prepared, run, config)
+            record = _asr_stage(
+                prepared, run, config, identity["model"].get("gigaam_vad"), deadline
+            )
         else:
             record = _review_stage(prepared, request, run, config, backend, asr_completed)
         record = _with_denials(record, guard.denied_events()[denied:])
@@ -679,6 +686,11 @@ def _acoustics_stage(prepared: _Prepared, run: runs.Run, asr_record: dict | None
     except Exception as error:
         return stage.failed(error)
     stage.fragment["measurements"] = measured["measurements"]
+    vad = asr_record["fragment"].get("gigaam_vad") if asr_record is not None else None
+    if vad is not None:
+        stage.fragment["measurements"].append(
+            gigaam.pause_measurement(vad, prepared.source.duration_s)
+        )
     reason = _word_prominence(stage, prepared, run, asr_record, measured)
     if reason is not None:
         stage.fragment["limitations"] = [f"{prominence.NAME} не посчитан: {reason}"]
@@ -715,13 +727,24 @@ def _word_prominence(
     return None
 
 
-def _asr_stage(prepared: _Prepared, run: runs.Run, config: Config) -> dict:
+def _asr_stage(
+    prepared: _Prepared,
+    run: runs.Run,
+    config: Config,
+    vad: dict | None = None,
+    deadline: float | None = None,
+) -> dict:
     stage = _Stage("asr")
     assert prepared.mono16k is not None
     try:
         with stage.step("transcribe"):
             if config.asr.engine == gigaam.ENGINE:
-                transcription = gigaam.transcribe(prepared.mono16k.samples, run, config)
+                if vad is not None:
+                    vad = vad.copy()
+                    stage.fragment["gigaam_vad"] = vad
+                transcription = gigaam.transcribe(
+                    prepared.mono16k.samples, run, config, vad, deadline
+                )
             else:
                 transcription = asr.transcribe(prepared.mono16k.samples, run, config)
     except Exception as error:

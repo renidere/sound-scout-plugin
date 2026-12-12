@@ -2,6 +2,7 @@
 
 import hashlib
 import importlib.metadata
+import io
 import json
 import math
 import os
@@ -33,6 +34,16 @@ PACKAGES = (
 SAMPLE_RATE = 16_000
 LONGFORM_THRESHOLD_SECONDS = 30.0
 VAD_STEP_SECONDS = 0.04
+ASR_RETURN_RESERVE_SECONDS = 2
+RESIDENT_REQUEST_SECONDS = 180
+VAD_BYTES = 5_417_979
+VAD_SHA256 = "b0673c0184bc30c4839e6e878d1a9d70c86fa538a29e55b24c382ddcb9afb2bf"
+VAD_THRESHOLDS = {
+    "threshold": 0.5,
+    "neg_threshold": 0.35,
+    "min_speech_duration": 0.1,
+    "min_silence_duration": 0.1,
+}
 CPU_THREADS = 4
 MODEL_FILES = ("v4_rnnt.ckpt", "v4_rnnt_raw_tokenizer.model", "v4_rnnt_e2e_tokenizer.model")
 MAX_OUTPUT_BYTES = 8 * 1024**2
@@ -111,6 +122,95 @@ def _load(source: Path, models: Path, cuda: bool):
     return model, round((time.monotonic() - started) * 1000)
 
 
+def vad_checkpoint(models: Path | None) -> tuple[dict, bytes | None]:
+    """Один снимок для сверки и загрузки: не открываем путь повторно после проверки."""
+    settings = {
+        "device": "cpu",
+        "sample_rate": SAMPLE_RATE,
+        "step_s": VAD_STEP_SECONDS,
+        "sha256": VAD_SHA256,
+        **VAD_THRESHOLDS,
+    }
+    try:
+        if models is None:
+            raise FileNotFoundError
+        fd = os.open(models / "vad.ckpt", os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size != VAD_BYTES:
+                return {"settings": settings, "error": "invalid"}, None
+            with os.fdopen(fd, "rb", closefd=False) as f:
+                data = f.read(VAD_BYTES + 1)
+        finally:
+            os.close(fd)
+    except FileNotFoundError:
+        return {"settings": settings, "error": "missing"}, None
+    except OSError:
+        return {"settings": settings, "error": "unreadable"}, None
+    if hashlib.sha256(data).hexdigest() != VAD_SHA256:
+        return {"settings": settings, "error": "invalid"}, None
+    return {"settings": settings, "error": None}, data
+
+
+def valid_spans(spans: object, duration_s: float) -> bool:
+    if not isinstance(spans, list):
+        return False
+    previous = 0.0
+    for pair in spans:
+        if not isinstance(pair, list | tuple) or len(pair) != 2:
+            return False
+        start, end = pair
+        if not all(type(t) in (float, int) for t in pair):
+            return False
+        if not previous <= start < end <= duration_s:
+            return False
+        previous = end
+    return True
+
+
+def _native_vad(models: Path, expected: dict, samples, deadline: float) -> dict:
+    try:
+        identity, data = vad_checkpoint(models)
+        if identity != expected:
+            return {"error": "changed"}
+        if data is None:
+            return {"error": identity["error"]}
+        if time.monotonic() >= deadline:
+            return {"error": "deadline"}
+
+        from collections import defaultdict
+        from typing import Any
+
+        import numpy as np
+        import torch
+        from gigaam import vad_utils
+        from omegaconf import DictConfig
+        from omegaconf.base import ContainerMetadata, Metadata
+        from omegaconf.nodes import AnyNode
+
+        allowed = [defaultdict, dict, ContainerMetadata, Metadata, DictConfig, AnyNode, Any]
+        with torch.serialization.safe_globals(allowed):
+            checkpoint = torch.load(io.BytesIO(data), map_location="cpu", weights_only=True)
+        vad = vad_utils.GigaAMVAD(checkpoint["cfg"])
+        vad.load_state_dict(checkpoint["state_dict"], strict=True)
+        vad.eval()
+        if vad.step_sec != VAD_STEP_SECONDS:
+            return {"error": "step"}
+        if time.monotonic() >= deadline:
+            return {"error": "deadline"}
+        probs = vad.speech_probs(torch.from_numpy(samples)).numpy()
+        if probs.ndim != 1 or not len(probs) or not np.all((probs >= 0) & (probs <= 1)):
+            return {"error": "probabilities"}
+        duration_s = len(samples) / SAMPLE_RATE
+        spans = vad_utils.speech_timestamps(probs, vad.step_sec, duration_s, **VAD_THRESHOLDS)
+        if not valid_spans(spans, duration_s):
+            return {"error": "intervals"}
+        return {"spans": spans}
+    except Exception:
+        # Ошибка необязательного измерения не должна потерять уже полученный текст ASR.
+        return {"error": "failed"}
+
+
 def _transcribe(
     source: Path, models: Path, audio_path: Path, request_path: Path, resident=None
 ) -> dict[str, object]:
@@ -147,13 +247,18 @@ def _transcribe(
                 name: _short_output(head, duration_s) for name, head in _heads(result).items()
             }
         inference_ms = round((time.monotonic() - inference_started) * 1000)
-        return {
+        document = {
             "outputs": outputs,
             "implementation": f"{type(model).__module__}.{type(model).__qualname__}",
             "method": method,
             "timing": {"model_load_ms": model_load_ms, "inference_ms": inference_ms},
             "network_guard_active": True,
         }
+        if "gigaam_vad" in request:
+            document["gigaam_vad"] = _native_vad(
+                models, request["gigaam_vad"], samples, request.get("vad_deadline", 0.0)
+            )
+        return document
     finally:
         wav_path.unlink(missing_ok=True)
 
@@ -294,7 +399,7 @@ def _serve(config: Path) -> None:
         signal.alarm(0)
         with channel.makefile("rb") as requests:
             while line := requests.readline(4097):
-                signal.alarm(180)
+                signal.alarm(RESIDENT_REQUEST_SECONDS)
                 if len(line) > 4096 or not line.endswith(b"\n"):
                     raise ValueError("invalid request size")
                 request = json.loads(line)

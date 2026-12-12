@@ -695,6 +695,12 @@ Git revision `323ca6982c2238f9a7dd728e769dce09e1bcb908`, лицензия MIT (`
 | `v4_rnnt.ckpt` | 486368170 | `3b44d3f09af3619e5a36efa86debc2807158e077457d41f683b9155ca7bd5f19` | MIT |
 | `v4_rnnt_raw_tokenizer.model` | 15374 | `dcbe2598d1b374065091832970593a06065d498a43fbb1787de73e180d0556bc` | MIT |
 | `v4_rnnt_e2e_tokenizer.model` | 14686 | `f547bcb38e071694ef1ddb25d9d40c86b4ab88cd0b16ab9fd52f27dd52c48e39` | MIT |
+| [`vad.ckpt`](https://cdn.chatwm.opensmodel.sberdevices.ru/GigaAM/vad.ckpt) (необязательный, GigaAM) | 5417979 | `b0673c0184bc30c4839e6e878d1a9d70c86fa538a29e55b24c382ddcb9afb2bf` | MIT |
+
+Для `pause_spans` помести проверенный локальный `vad.ckpt` в `asr.gigaam_model_dir` рядом с
+`v4_rnnt.ckpt`. При совместном запросе `content` и `measurements` worker сверяет SHA-256 перед
+каждой загрузкой и запускает GigaAM VAD на CPU, в том числе в режиме CUDA. Нет автозагрузки
+или подстановки другого детектора. Для ASR и запуска постоянного процесса файл не нужен.
 
 Отдельный interpreter — Python 3.13.17. SHA-256 исполняемого файла и установленных артефактов
 каждого пакета, их размеры и версии закреплены в `docs/gigaam-runtime-lock.json`. Это пины

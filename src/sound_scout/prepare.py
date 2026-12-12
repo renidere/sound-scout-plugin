@@ -1,4 +1,4 @@
-"""The ASR input: the working mono resampled to 16 kHz as a recorded derivative (R02, R04).
+"""Input for ASR and optional GigaAM VAD: working mono resampled to 16 kHz (R02, R04).
 
 `mono16k` takes the working mono signal `channels.choose_mono` produced, at its native sample
 rate, and builds the one derivative `asr.transcribe` consumes: a float32 array at 16 kHz that
@@ -15,9 +15,9 @@ and after, SHA-256 of the source mono and of the derivative, the resampler and i
 ffmpeg version, the limits applied, and the same data as one `{"name", "settings"}` entry for
 `provenance.transformations` of the result contract (`Mono16k.transformation`).
 
-The derivative is the ASR input only: the channel report and `acoustics.measure` keep working on
-the original mono (R04: measurements refer to the source signal), and nothing here applies gain,
-trims or normalises. A derivative whose length differs from the source by `DURATION_TOLERANCE_S`
+ASR and the optional GigaAM VAD for `pause_spans` use the derivative. The channel report and
+`acoustics.measure` use the signal at its original rate (R04). Nothing here applies gain, trims
+or normalises. A derivative whose length differs from the source by `DURATION_TOLERANCE_S`
 or more is refused (`duration_mismatch`) rather than kept. A repeated call for the same run and
 the same mono returns the derivative already written, checked against the record by SHA-256,
 without running ffmpeg; a different mono for a run that already holds a derivative is refused

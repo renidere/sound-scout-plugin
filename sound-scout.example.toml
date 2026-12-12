@@ -51,8 +51,10 @@
 # и хеш исходников. Процесс ограничен `worker_deadline_seconds` и `max_subprocess_memory_mib`;
 # на проверенной станции для загрузки модели потребовалось `max_subprocess_memory_mib = 4096`.
 # Вход длиннее 30 с обрабатывает `transcribe_longform`; для его сегментации используются интервалы
-# существующего Silero VAD, отдельная модель GigaAM VAD не загружается. Бинарные вероятности
-# этого VAD могут разделить непрерывную речь на границах сегментов; ограничение пишется в raw.
+# существующего Silero VAD. Бинарные вероятности этого VAD могут разделить непрерывную речь
+# на границах сегментов; ограничение пишется в raw.
+# Для pause_spans (content + measurements) положи необязательный vad.ckpt в gigaam_model_dir.
+# GigaAM VAD работает на CPU без автозагрузки. SHA-256 — в docs/dependencies.md §9.
 ## [asr]
 ## engine = "gigaam"
 ## model = "v4_rnnt"

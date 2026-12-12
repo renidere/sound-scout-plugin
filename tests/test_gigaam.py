@@ -3,10 +3,13 @@
 import dataclasses
 import hashlib
 import json
+import os
 import socket
 import stat
 import subprocess
 import sys
+import time
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,7 +18,7 @@ import pytest
 
 from sound_scout import app, asr, doctor, findings, gigaam, gigaam_worker, proc, smoke
 from sound_scout.config import Asr, Config
-from sound_scout.runs import open_run
+from sound_scout.runs import RequestMismatch, open_run
 from tests.test_ingest import write_wav
 from tests.test_prominence import utterance
 
@@ -83,7 +86,12 @@ def fake_outputs(duration_s: float) -> dict[str, object]:
 
 
 @pytest.fixture
-def fake_process(monkeypatch: pytest.MonkeyPatch):
+def vad_reply():
+    return {}
+
+
+@pytest.fixture
+def fake_process(monkeypatch: pytest.MonkeyPatch, vad_reply):
     calls: list[list[str]] = []
     requests: list[dict] = []
 
@@ -110,11 +118,30 @@ def fake_process(monkeypatch: pytest.MonkeyPatch):
                 "method": method,
                 "timing": {"model_load_ms": 10, "inference_ms": 20},
                 "network_guard_active": True,
+                **vad_reply,
             }
         )
 
     monkeypatch.setattr(gigaam, "proc", SimpleNamespace(run=run))
     return calls, requests
+
+
+@pytest.fixture
+def in_process(monkeypatch):
+    def execute(request, config, run, backend, identity, cancel, deadline):
+        app._run_stages(request, config, run, backend, identity, deadline)
+
+    monkeypatch.setattr(app, "_execute", execute)
+
+
+@pytest.fixture
+def vad_weights(monkeypatch, gigaam_config):
+    path = Path(gigaam_config.asr.gigaam_model_dir) / "vad.ckpt"
+    data = b"synthetic"
+    path.write_bytes(data)
+    monkeypatch.setattr(gigaam_worker, "VAD_BYTES", len(data))
+    monkeypatch.setattr(gigaam_worker, "VAD_SHA256", hashlib.sha256(data).hexdigest())
+    return path
 
 
 def transcribe(config: Config, seconds: float = 2.0):
@@ -155,7 +182,9 @@ def test_cuda_smoke_uses_resident_run_layout_and_removes_only_its_run(gigaam_con
     assert existing.path.is_dir()
 
 
-def test_cuda_receipt_after_two_requests_on_one_channel(gigaam_config, fake_process, monkeypatch):
+def test_cuda_receipt_after_two_requests_on_one_channel(
+    gigaam_config, fake_process, monkeypatch, vad_weights
+):
     config = dataclasses.replace(
         gigaam_config, asr=dataclasses.replace(gigaam_config.asr, gigaam_device="cuda")
     )
@@ -175,12 +204,23 @@ def test_cuda_receipt_after_two_requests_on_one_channel(gigaam_config, fake_proc
                 "method": "transcribe",
                 "network_guard_active": True,
                 "timing": {"model_load_ms": 0, "inference_ms": 100},
+                "gigaam_vad": {"spans": [[0.1, 0.4], [0.6, 1.9]]}
+                if request_id == "first"
+                else {"error": "missing"},
             }
             peer.sendall(json.dumps(reply).encode() + b"\n")
-            result = gigaam.transcribe(np.full(32000, 0.1, dtype=np.float32), run, config)
+            vad = gigaam.vad_identity(config)
+            result = gigaam.transcribe(np.full(32000, 0.1, dtype=np.float32), run, config, vad)
             assert result.status == "completed", result.reason
+            pause = gigaam.pause_measurement(vad, 2.0)
+            if request_id == "first":
+                assert pause["value"] == [{"start": 0.4, "end": 0.6}]
+                vad_weights.unlink()
+            else:
+                assert pause["value"] is None and "vad.ckpt" in pause["reason"]
             request = json.loads(peer.recv(4096))
             assert request["run"] == run.run_id
+            assert "vad.ckpt" not in request["identity"]["files"]
             assert request["identity"]["tree"] == result.raw["code"]["tree_sha256"]
             receipt = json.loads(result.receipt_path.read_bytes())
             assert receipt["device"] == "cuda" and receipt["fp16_encoder"] and receipt["resident"]
@@ -311,6 +351,21 @@ def test_identity_skips_the_gigaam_probe_without_an_asr_layer(
     identity = app._identity(request, gigaam_config, preflight)
 
     assert identity["model"]["asr"] == {"engine": "gigaam", "model": "v4_rnnt"}
+    assert "gigaam_vad" not in identity["model"]
+
+
+def test_content_alone_skips_native_vad(gigaam_config, fake_process, vad_weights):
+    request = app.AnalyzeRequest("x", layers=("content",))
+    identity = app._identity(request, gigaam_config, app._Preflight(None, "0" * 64, None))
+    assert "gigaam_vad" not in identity["model"]
+
+
+def test_vad_checkpoint_closes_directory_descriptor(tmp_path):
+    (tmp_path / "vad.ckpt").mkdir()
+    before = len(os.listdir("/proc/self/fd"))
+    identity, data = gigaam_worker.vad_checkpoint(tmp_path)
+    assert data is None and identity["error"] == "invalid"
+    assert len(os.listdir("/proc/self/fd")) == before
 
 
 def test_gigaam_probe_reports_an_invalid_or_unreadable_checkout(
@@ -382,7 +437,7 @@ def test_gigaam_writes_raw_and_e2e_with_words_and_no_whisper_confidences(
 
 
 def test_gigaam_word_prominence_reports_timing_limits_without_whisper_validation(
-    gigaam_config: Config, fake_process, monkeypatch: pytest.MonkeyPatch
+    gigaam_config: Config, fake_process, monkeypatch: pytest.MonkeyPatch, in_process
 ) -> None:
     samples, words = utterance()
     wav = gigaam_config.allowed_roots[0] / "speech.wav"
@@ -393,11 +448,6 @@ def test_gigaam_word_prominence_reports_timing_limits_without_whisper_validation
     segment = {"start": 0.0, "end": duration, "text": text, "words": words}
     outputs["e2e"] = {"text": text, "segments": [segment]}
     monkeypatch.setattr(sys.modules[__name__], "fake_outputs", lambda _: outputs)
-
-    def execute_in_process(request, config, run, backend, audio_sha256, *_):
-        app._run_stages(request, config, run, backend, audio_sha256)
-
-    monkeypatch.setattr(app, "_execute", execute_in_process)
 
     request = app.AnalyzeRequest(str(wav), layers=("content", "measurements", "sound"))
     run = app.analyze(request, gigaam_config).run
@@ -422,6 +472,119 @@ def test_gigaam_word_prominence_reports_timing_limits_without_whisper_validation
         assert "0037" not in text and "0,763" not in text and "PASS" not in text
     assert saved["stages"]["audio_review"]["status"] == "unavailable"
     assert saved["capabilities"]["validated_ru"] is False
+
+
+@pytest.mark.parametrize(
+    ("spans", "expected"),
+    [
+        ([], []),
+        ([[0.2, 1.8]], []),
+        (
+            [[0.1, 0.3], [0.3, 0.400001], [0.51, 0.6], [1.8, 1.94]],
+            [{"start": 0.400001, "end": 0.51}, {"start": 0.6, "end": 1.8}],
+        ),
+    ],
+)
+def test_pause_spans_saved_from_native_vad_only(
+    gigaam_config, fake_process, vad_reply, vad_weights, in_process, monkeypatch, spans, expected
+):
+    wav = write_wav(gigaam_config.allowed_roots[0] / "test.wav", np.full(32000, 1000), 16000)
+    silero = [{"start": 0.0, "end": 2.0}]
+    monkeypatch.setattr(asr.acoustics, "speech_activity", lambda *_: silero)
+    vad_reply["gigaam_vad"] = {"spans": spans}
+    request = app.AnalyzeRequest(str(wav), "pauses", ("content", "measurements"))
+    started = time.monotonic()
+    run = app.analyze(request, gigaam_config).run
+    vad_deadline = fake_process[1][0]["vad_deadline"]
+    assert started < vad_deadline < started + gigaam_config.budgets.worker_deadline_seconds
+    saved = json.loads((run.path / "result.json").read_bytes())
+    findings.validate(saved, run=run)
+    assert saved["status"] == "complete" and saved["findings"] == []
+    raw = json.loads((run.path / "asr/raw.json").read_bytes())
+    assert raw["speech_spans"] == silero and "gigaam_vad" not in raw
+    assert raw["segments"][0]["words"] == fake_outputs(2)["e2e"]["segments"][0]["words"]
+    [pause] = [m for m in saved["measurements"] if m["name"] == "pause_spans"]
+    assert pause["value"] == expected and pause["reason"] is None and pause["unit"] == "s"
+    assert pause["method"] == "gigaam_vad"
+    assert pause["settings"] == {
+        "device": "cpu",
+        "sample_rate": 16000,
+        "step_s": 0.04,
+        "threshold": 0.5,
+        "neg_threshold": 0.35,
+        "min_speech_duration": 0.1,
+        "min_silence_duration": 0.1,
+        "sha256": hashlib.sha256(vad_weights.read_bytes()).hexdigest(),
+    }
+    markdown = (run.path / "report.md").read_text()
+    assert "`pause_spans`" in markdown and "`gigaam_vad`" in markdown
+    assert json.dumps(pause["settings"], sort_keys=True) in markdown
+    for text in (" ".join(pause["limitations"]), markdown):
+        assert "приблизительны" in text and "естественных паузах не проверена" in text
+        assert "не доказывает дефект речи" in text
+    assert app.analyze(request, gigaam_config).reused
+    vad_weights.write_bytes(b"corrupted")
+    with pytest.raises(RequestMismatch):
+        app.analyze(request, gigaam_config)
+    assert len(fake_process[1]) == 1
+    assert fake_process[1][0]["gigaam_vad"]["settings"] == pause["settings"]
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("missing", "Нет файла"),
+        ("invalid", "SHA-256"),
+        ("failed", "Сбой"),
+        ("deadline", "Недостаточно времени"),
+        ("changed", "изменились"),
+        ("absent", "ответа"),
+        ("bad", "интервалы"),
+    ],
+)
+def test_unavailable_pause_spans_keep_completed_stages(
+    gigaam_config, fake_process, vad_reply, vad_weights, in_process, case, reason
+):
+    if case == "missing":
+        vad_weights.unlink()
+    elif case == "invalid":
+        vad_weights.write_bytes(b"corrupted")
+    elif case == "bad":
+        vad_reply["gigaam_vad"] = {"spans": [[0, float("nan")]]}
+    elif case != "absent":
+        vad_reply["gigaam_vad"] = {"error": case}
+    wav = write_wav(gigaam_config.allowed_roots[0] / "test.wav", np.full(32000, 1000), 16000)
+    request = app.AnalyzeRequest(str(wav), layers=("content", "measurements"))
+    run = app.analyze(request, gigaam_config).run
+    saved = json.loads((run.path / "result.json").read_bytes())
+    findings.validate(saved, run=run)
+    assert saved["status"] == "complete"
+    [pause] = [m for m in saved["measurements"] if m["name"] == "pause_spans"]
+    assert pause["value"] is None and reason in pause["reason"]
+    assert "/" not in pause["reason"]
+    assert f"не получено: {pause['reason']}" in (run.path / "report.md").read_text()
+
+
+@pytest.mark.parametrize(
+    "spans",
+    [
+        [[0, 0.8], [0.79, 1]],
+        [[0.9, 1], [0.3, 0.4]],
+        [[0, 0]],
+        [[-0.01, 1]],
+        [[0, 1.001]],
+        [[0, float("inf")]],
+        [[False, 1]],
+        [[0, "1"]],
+        [[0]],
+        None,
+    ],
+)
+def test_invalid_native_intervals_are_unavailable(spans, gigaam_config, vad_weights):
+    vad = gigaam.vad_identity(gigaam_config)
+    gigaam._record_vad(vad, {"spans": spans}, 1.0)
+    pause = gigaam.pause_measurement(vad, 1.0)
+    assert pause["value"] is None and "интервалы" in pause["reason"]
 
 
 def test_gigaam_longform_is_selected_above_thirty_seconds_and_keeps_source_times(
@@ -560,6 +723,7 @@ def test_dependencies_pin_the_gigaam_code_model_and_runtime() -> None:
     )
     for value in (
         REVISION,
+        gigaam_worker.VAD_SHA256,
         "3b44d3f09af3619e5a36efa86debc2807158e077457d41f683b9155ca7bd5f19",
         "dcbe2598d1b374065091832970593a06065d498a43fbb1787de73e180d0556bc",
         "f547bcb38e071694ef1ddb25d9d40c86b4ab88cd0b16ab9fd52f27dd52c48e39",
@@ -612,20 +776,22 @@ def test_gigaam_subprocess_failure_is_a_failed_stage_without_raw(
 
 
 @pytest.mark.parametrize("seconds", [2.0, 31.0])
+@pytest.mark.parametrize("resident", [False, True])
 def test_gigaam_worker_transcribes_short_and_longform_with_stubs(
-    seconds: float, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    seconds: float, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resident, vad_weights
 ) -> None:
-    source, models = tmp_path / "source", tmp_path / "models"
-    source.mkdir()
-    models.mkdir()
+    source, models = tmp_path / "GigaAM", vad_weights.parent
     audio_path = tmp_path / "input.npy"
     request_path = tmp_path / "request.json"
     samples = np.full(round(seconds * asr.SAMPLE_RATE), 0.1, dtype=np.float32)
     np.save(audio_path, samples, allow_pickle=False)
-    request_path.write_text(
-        json.dumps({"duration_s": seconds, "speech_spans": [{"start": 0.0, "end": seconds}]}),
-        encoding="utf-8",
-    )
+    request = {
+        "duration_s": seconds,
+        "speech_spans": [{"start": 0.0, "end": seconds}],
+        "gigaam_vad": gigaam_worker.vad_checkpoint(models)[0],
+        "vad_deadline": time.monotonic() + 60,
+    }
+    request_path.write_text(json.dumps(request))
     calls = []
     word = SimpleNamespace(text="привет", start=0.25, end=1.0)
     short = SimpleNamespace(text="привет", words=[word])
@@ -645,9 +811,47 @@ def test_gigaam_worker_transcribes_short_and_longform_with_stubs(
 
     FakeModel.__module__ = "gigaam.model"
     FakeModel.__qualname__ = "GigaAMDualASR"
-    fake_gigaam = SimpleNamespace(load_model=lambda *args, **kwargs: FakeModel())
+    spans = [(0.08, 0.32), (seconds - 0.8, seconds - 0.4)]
+
+    def load(stream, *, map_location, weights_only):
+        calls.append(("load", stream.read(), map_location, weights_only))
+        return {"cfg": "config", "state_dict": "state"}
+
+    class Vad:
+        step_sec = 0.04
+
+        def __init__(self, cfg):
+            self.cfg = cfg
+
+        def load_state_dict(self, state, *, strict):
+            calls.append(("state", self.cfg, state, strict))
+
+        def eval(self):
+            calls.append("eval")
+
+        def speech_probs(self, audio):
+            calls.append(("probs", np.array_equal(audio, samples)))
+            return SimpleNamespace(numpy=lambda: np.array([0.75, 0.1]))
+
+    def timestamps(probs, step, duration, **kwargs):
+        calls.append(("timestamps", probs.tolist(), step, duration, kwargs))
+        return spans
+
+    vad_utils = SimpleNamespace(GigaAMVAD=Vad, speech_timestamps=timestamps)
+    fake_gigaam = SimpleNamespace(
+        load_model=lambda *args, **kwargs: FakeModel(), vad_utils=vad_utils
+    )
     fake_torch = SimpleNamespace(
-        set_num_threads=lambda _: None, set_num_interop_threads=lambda _: None
+        set_num_threads=lambda _: None,
+        set_num_interop_threads=lambda _: None,
+        serialization=SimpleNamespace(safe_globals=nullcontext),
+        from_numpy=lambda x: x,
+        load=load,
+    )
+    monkeypatch.setitem(sys.modules, "omegaconf", SimpleNamespace(DictConfig=dict))
+    monkeypatch.setitem(sys.modules, "omegaconf.nodes", SimpleNamespace(AnyNode=object))
+    monkeypatch.setitem(
+        sys.modules, "omegaconf.base", SimpleNamespace(ContainerMetadata=dict, Metadata=dict)
     )
     monkeypatch.setitem(sys.modules, "gigaam", fake_gigaam)
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
@@ -658,7 +862,8 @@ def test_gigaam_worker_transcribes_short_and_longform_with_stubs(
     )
     monkeypatch.setattr(sys, "path", list(sys.path))
 
-    document = gigaam_worker._transcribe(source, models, audio_path, request_path)
+    model = FakeModel() if resident else None
+    document = gigaam_worker._transcribe(source, models, audio_path, request_path, model)
 
     method = "transcribe_longform" if seconds > 30 else "transcribe"
     assert document["method"] == method
@@ -667,10 +872,47 @@ def test_gigaam_worker_transcribes_short_and_longform_with_stubs(
         {"start": 0.25, "end": 1.0, "word": "привет"}
     ]
     assert calls[0][0] == method
+    assert calls[1:] == [
+        ("load", b"synthetic", "cpu", True),
+        ("state", "config", "state", True),
+        "eval",
+        ("probs", True),
+        ("timestamps", [0.75, 0.1], 0.04, seconds, gigaam_worker.VAD_THRESHOLDS),
+    ]
+    assert document["gigaam_vad"] == {"spans": spans}
     if seconds > 30:
         probabilities = calls[0][1]["vad"](samples)
         assert set(probabilities) == {1.0}
+        assert calls[0][1].get("fr_batch_size") == (1 if resident else None)
     assert not audio_path.with_suffix(".wav").exists()
+
+    request_path.write_text(json.dumps({**request, "vad_deadline": 0.0}))
+    calls.clear()
+    expired = gigaam_worker._transcribe(source, models, audio_path, request_path, model)
+    assert expired["outputs"] == document["outputs"]
+    assert expired["gigaam_vad"] == {"error": "deadline"}
+    assert len(calls) == 1 and calls[0][0] == method
+    request_path.write_text(json.dumps(request))
+
+    def fail(*args, **kwargs):
+        raise RuntimeError(str(vad_weights))
+
+    fake_torch.load = fail
+    failed = gigaam_worker._transcribe(source, models, audio_path, request_path, model)
+    assert failed["outputs"] == document["outputs"]
+    assert failed["gigaam_vad"] == {"error": "failed"}
+    vad_weights.write_bytes(b"corrupted")
+    changed = gigaam_worker._transcribe(source, models, audio_path, request_path, model)
+    assert changed["outputs"] == document["outputs"]
+    assert changed["gigaam_vad"] == {"error": "changed"}
+    for error in ("invalid", "missing"):
+        if error == "missing":
+            vad_weights.unlink()
+        request["gigaam_vad"] = gigaam_worker.vad_checkpoint(models)[0]
+        request_path.write_text(json.dumps(request))
+        unavailable = gigaam_worker._transcribe(source, models, audio_path, request_path, model)
+        assert unavailable["outputs"] == document["outputs"]
+        assert unavailable["gigaam_vad"] == {"error": error}
 
 
 def test_gigaam_worker_error_removes_the_temporary_wav(
