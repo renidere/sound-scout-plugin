@@ -3891,15 +3891,17 @@ def test_a_fork_the_station_refused_runs_the_step_again_after_a_growing_pause(
     calls = []
 
     def action(left: float) -> str:
-        calls.append(time.time())
+        calls.append(time.monotonic())
         if len(calls) <= 3:
             raise OSError((errno.ENOMEM, errno.EAGAIN, errno.ENOMEM)[len(calls) - 1], "no fork")
         return "done"
 
     assert vast.transport_retry(run, "size m", action, time.time() + 30) == "done"
-    pauses = [round(b - a, 1) for a, b in itertools.pairwise(calls)]
-    assert pauses == [0.5, 1.0, 1.2]  # 0.5 s doubling, never longer than ssh_retry_s
     retries = [e for e in run.journal.replay() if e["event"] == "transport_retry"]
+    pauses = [e["pause_s"] for e in retries]
+    assert pauses == [0.5, 1.0, 1.2]  # 0.5 s doubling, never longer than ssh_retry_s
+    for (start, end), pause in zip(itertools.pairwise(calls), pauses, strict=True):
+        assert end - start >= pause
     assert [(e["outcome"], e["tries"]) for e in retries] == [("local_retry", n) for n in (1, 2, 3)]
     assert retries[0]["error"] == "OSError: ENOMEM" and not host.calls  # the host is not asked
 
