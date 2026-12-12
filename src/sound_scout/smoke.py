@@ -26,7 +26,8 @@ recording and loads the model, `asr` runs only when named; `DEFAULT_COMPONENTS` 
 synthetic ones.
 
 Nothing is downloaded, and no recording is read except the one `asr` is pointed at.
-Everything this module writes goes into a temporary `<data_root>/.smoke-*` directory, removed
+Everything this module writes goes into a temporary `<data_root>/.smoke-*` directory (for the
+resident CUDA worker, `<data_root>/runs/<uuid>` without a request index), removed
 whatever happens (the raw transcript of `asr` with it), and into `<data_root>/receipts/`;
 onnxruntime, imported for the speech detector, has its telemetry switched off before the import
 (`guard.disable_telemetry`), so it writes nothing either. The network guard is the caller's: the
@@ -261,9 +262,8 @@ def asr(config: Config) -> Path:
     state = doctor.component_status("asr", config, config.data_root)
     if state["status"] == "unavailable":
         raise SmokeFailed("asr", str(state["reason"]))
-    with _smoke_dir(config, "asr") as work:
+    with _asr_run(config) as run:
         try:
-            run = _scratch_run(work)
             source = ingest.decode(recording, run, config)
             audio = channels.load(source)
             mono, _ = channels.choose_mono(audio, channels.report(audio))
@@ -400,12 +400,35 @@ def _smoke_dir(config: Config, component: str) -> Iterator[Path]:
         shutil.rmtree(work, ignore_errors=True)
 
 
-def _scratch_run(work: Path) -> runs.Run:
-    """A run directory inside the smoke work directory; `runs.open_run` would leave a run behind."""
-    run_dir = work / "run"
+@contextlib.contextmanager
+def _asr_run(config: Config) -> Iterator[runs.Run]:
+    # GPU-процесс получает только идентификатор. Путь строит сам внутри runs/.
+    with contextlib.ExitStack() as stack:
+        try:
+            if config.asr.gigaam_device == "cuda":
+                parent = config.data_root / runs.RUNS_DIR_NAME
+                parent.mkdir(mode=DIR_MODE, exist_ok=True)
+                directory = paths.resolve_output(parent, runs.new_run_id(), config)
+                run = _scratch_run(directory.parent, run_id=directory.name)
+                stack.callback(shutil.rmtree, run.path, ignore_errors=True)
+            else:
+                work = stack.enter_context(_smoke_dir(config, "asr"))
+                run = _scratch_run(work)
+        except paths.PathDenied as error:
+            raise SmokeFailed("asr", f"work directory refused: {error.reason}") from None
+        except OSError as error:
+            raise SmokeFailed(
+                "asr", f"cannot write the smoke work files: {error.strerror}"
+            ) from None
+        yield run
+
+
+def _scratch_run(work: Path, *, run_id: str | None = None) -> runs.Run:
+    """Без индекса запросов. Вызывающий код удаляет каталог из .smoke-* или runs/ (CUDA)."""
+    run_dir = work / (run_id or "run")
     os.mkdir(run_dir, DIR_MODE)
     return runs.Run(
-        run_id=f"smoke-{uuid.uuid4().hex}",
+        run_id=run_id or f"smoke-{uuid.uuid4().hex}",
         path=run_dir,
         request_id="smoke",
         identity_hash="",

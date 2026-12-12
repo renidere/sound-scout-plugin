@@ -3,7 +3,9 @@
 import dataclasses
 import hashlib
 import json
+import socket
 import stat
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,7 +13,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from sound_scout import app, asr, doctor, gigaam, gigaam_worker, proc
+from sound_scout import app, asr, doctor, gigaam, gigaam_worker, proc, smoke
 from sound_scout.config import Asr, Config
 from sound_scout.runs import open_run
 
@@ -135,6 +137,140 @@ def test_gigaam_probe_names_code_model_and_environment_without_paths(
     assert identity["environment"]["packages"]["onnxruntime"] == "1.test"
     assert identity["environment"]["network_guard_active"] is True
     assert str(gigaam_config.allowed_roots[0].parent) not in json.dumps(identity)
+
+
+def test_cuda_smoke_uses_resident_run_layout_and_removes_only_its_run(gigaam_config: Config):
+    config = dataclasses.replace(
+        gigaam_config, asr=dataclasses.replace(gigaam_config.asr, gigaam_device="cuda")
+    )
+    existing = open_run("unrelated", IDENTITY, config.data_root)
+    with pytest.raises(OSError, match="interrupted"), smoke._asr_run(config) as run:
+        assert run.path == config.data_root / "runs" / run.run_id
+        assert len(run.run_id) == 32 and int(run.run_id, 16) > 0
+        (run.path / "temporary").touch()
+        raise OSError("interrupted")
+    assert not run.path.exists()
+    assert existing.path.is_dir()
+
+
+def test_cuda_receipt_after_two_requests_on_one_channel(gigaam_config, fake_process, monkeypatch):
+    config = dataclasses.replace(
+        gigaam_config, asr=dataclasses.replace(gigaam_config.asr, gigaam_device="cuda")
+    )
+    monkeypatch.setattr(asr.acoustics, "speech_activity", lambda *_: [{"start": 0.0, "end": 2.0}])
+    client, peer = socket.socketpair()
+    with client, peer:
+        monkeypatch.setattr(gigaam, "local_channel", client.dup)
+        peer.settimeout(2)
+        for request_id in ("first", "second"):
+            run = open_run(request_id, IDENTITY, config.data_root)
+            reply = {
+                "run": run.run_id,
+                "implementation": gigaam.IMPLEMENTATION,
+                "outputs": fake_outputs(2),
+                "device": "cuda",
+                "fp16_encoder": True,
+                "method": "transcribe",
+                "network_guard_active": True,
+                "timing": {"model_load_ms": 0, "inference_ms": 100},
+            }
+            peer.sendall(json.dumps(reply).encode() + b"\n")
+            result = gigaam.transcribe(np.full(32000, 0.1, dtype=np.float32), run, config)
+            assert result.status == "completed", result.reason
+            request = json.loads(peer.recv(4096))
+            assert request["run"] == run.run_id
+            assert request["identity"]["tree"] == result.raw["code"]["tree_sha256"]
+            receipt = json.loads(result.receipt_path.read_bytes())
+            assert receipt["device"] == "cuda" and receipt["fp16_encoder"] and receipt["resident"]
+            assert result.raw["outputs"]["raw"]["text"] == "привет"
+    assert not fake_process[1]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux CUDA worker")
+def test_resident_checks_loaded_script_across_requests(gigaam_config, monkeypatch):
+    cfg = dataclasses.replace(
+        gigaam_config, asr=dataclasses.replace(gigaam_config.asr, gigaam_device="cuda")
+    )
+    root = cfg.data_root.parent
+    script = root / "worker.py"
+    script.write_bytes(gigaam.WORKER.read_bytes())
+    monkeypatch.setattr(gigaam, "WORKER", script)
+    toml = root / "test.toml"
+    toml.write_text(
+        f'data_root = "{cfg.data_root}"\n[asr]\nengine = "gigaam"\nmodel = "v4_rnnt"\n'
+        f'gigaam_device = "cuda"\ngigaam_source = "{cfg.asr.gigaam_source}"\n'
+        f'gigaam_model_dir = "{cfg.asr.gigaam_model_dir}"\n'
+    )
+    stub = """
+import importlib.util, sys
+from pathlib import Path
+from types import SimpleNamespace
+spec = importlib.util.spec_from_file_location('worker', sys.argv[1])
+w = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(w)
+w._offline()
+w._load = lambda *args: (SimpleNamespace(transcribe=lambda *a, **k: dict(raw={}, e2e={})), 1)
+w._transcribe = lambda *a, **k: dict(implementation="gigaam.model.GigaAMDualASR")
+w._serve(Path(sys.argv[2]))
+"""
+    monkeypatch.setattr(gigaam, "_environment", lambda *args: (gigaam_worker._identity(), None))
+    client, peer = socket.socketpair()
+    with client, peer:
+        client.settimeout(4)
+        monkeypatch.setattr(gigaam, "local_channel", client.dup)
+        child = subprocess.Popen([sys.executable, "-IBc", stub, script, toml], stdin=peer)
+        peer.close()
+        try:
+            assert client.recv(1) == b"R"
+            for run_id in ("a" * 32, "b" * 32):
+                identity, reason = gigaam.probe(cfg)
+                assert reason is None
+                assert gigaam._resident(cfg, run_id, identity)["run"] == run_id
+            script.write_bytes(script.read_bytes() + b"\n# upgraded\n")
+            changed, _ = gigaam.probe(cfg)
+            with pytest.raises(gigaam.GigaAMError):
+                gigaam._resident(cfg, "c" * 32, changed)
+            assert child.wait(timeout=4) != 0
+        finally:
+            child.kill()
+            child.wait()
+
+
+def test_cuda_rejects_stale_response_without_cpu_retry(
+    gigaam_config: Config, fake_process, monkeypatch
+) -> None:
+    config = dataclasses.replace(
+        gigaam_config, asr=dataclasses.replace(gigaam_config.asr, gigaam_device="cuda")
+    )
+    client, peer = socket.socketpair()
+    with client, peer:
+        monkeypatch.setattr(gigaam, "local_channel", client.dup)
+        reply = {
+            "run": "f" * 32,
+            "device": "cuda",
+            "fp16_encoder": True,
+            "implementation": gigaam.IMPLEMENTATION,
+            "outputs": fake_outputs(2),
+            "method": "transcribe",
+            "network_guard_active": True,
+            "timing": {"model_load_ms": 0, "inference_ms": 20},
+        }
+        peer.sendall(json.dumps(reply).encode() + b"\n")
+        result = transcribe(config)
+        assert result.status == "failed"
+        assert "unexpected resident worker response" in result.reason
+        assert all(call[3] == "identity" for call in fake_process[0])
+        assert not list(config.data_root.rglob("*.npy"))
+
+
+def test_no_gpu_channel_is_a_failure(gigaam_config: Config, fake_process, monkeypatch) -> None:
+    config = dataclasses.replace(
+        gigaam_config, asr=dataclasses.replace(gigaam_config.asr, gigaam_device="cuda")
+    )
+    monkeypatch.setattr(gigaam, "local_channel", lambda: None)
+    result = transcribe(config)
+    assert result.status == "failed"
+    assert "resident GigaAM worker" in result.reason
 
 
 def test_gigaam_identity_is_cached_until_a_file_changes(

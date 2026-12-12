@@ -1,13 +1,20 @@
-"""Isolated GigaAM process. Its stdout is one bounded JSON document consumed by `gigaam.py`."""
+"""Одноразовые команды пишут JSON в stdout. Resident отвечает по локальному сокету на fd 0."""
 
+import hashlib
 import importlib.metadata
 import json
 import math
 import os
 import platform
+import re
+import signal
 import socket
+import stat
 import sys
+import tempfile
 import time
+import tomllib
+import wave
 from pathlib import Path
 
 PACKAGES = (
@@ -27,6 +34,10 @@ SAMPLE_RATE = 16_000
 LONGFORM_THRESHOLD_SECONDS = 30.0
 VAD_STEP_SECONDS = 0.04
 CPU_THREADS = 4
+MODEL_FILES = ("v4_rnnt.ckpt", "v4_rnnt_raw_tokenizer.model", "v4_rnnt_e2e_tokenizer.model")
+MAX_OUTPUT_BYTES = 8 * 1024**2
+AUDIO_FILE = "gigaam-input.npy"
+REQUEST_FILE = "gigaam-request.json"
 BLOCKED_EVENTS = {
     "socket.connect",
     "socket.getaddrinfo",
@@ -71,8 +82,37 @@ def _version(name: str) -> str | None:
         return None
 
 
+def _load(source: Path, models: Path, cuda: bool):
+    sys.path.insert(0, str(source))
+    import gigaam
+    import torch
+
+    torch.set_num_threads(CPU_THREADS)
+    torch.set_num_interop_threads(1)
+    if cuda:
+        if not torch.cuda.is_available():
+            raise SystemExit(45)
+        # Оставляем запас для контекста драйвера вне аллокатора PyTorch.
+        total = torch.cuda.get_device_properties(0).total_memory
+        torch.cuda.set_per_process_memory_fraction(min(0.75, (2.7 * 1024**3) / total), 0)
+    started = time.monotonic()
+    model = gigaam.load_model(
+        str(models / "v4_rnnt.ckpt"),
+        device="cuda" if cuda else "cpu",
+        fp16_encoder=cuda,
+        use_flash=False,
+        download_root=str(models),
+    )
+    if cuda:
+        parameter = next(model.encoder.parameters())
+        if not parameter.is_cuda or parameter.dtype != torch.float16:
+            raise SystemExit(46)
+        torch.cuda.synchronize()
+    return model, round((time.monotonic() - started) * 1000)
+
+
 def _transcribe(
-    source: Path, models: Path, audio_path: Path, request_path: Path
+    source: Path, models: Path, audio_path: Path, request_path: Path, resident=None
 ) -> dict[str, object]:
     import numpy as np
 
@@ -88,21 +128,7 @@ def _transcribe(
         import soundfile as sf
 
         sf.write(wav_path, samples, SAMPLE_RATE, subtype="FLOAT")
-        sys.path.insert(0, str(source))
-        import gigaam
-        import torch
-
-        torch.set_num_threads(CPU_THREADS)
-        torch.set_num_interop_threads(1)
-        load_started = time.monotonic()
-        model = gigaam.load_model(
-            str(models / "v4_rnnt.ckpt"),
-            device="cpu",
-            fp16_encoder=False,
-            use_flash=False,
-            download_root=str(models),
-        )
-        model_load_ms = round((time.monotonic() - load_started) * 1000)
+        model, model_load_ms = _load(source, models, False) if resident is None else (resident, 0)
         inference_started = time.monotonic()
         if duration_s > LONGFORM_THRESHOLD_SECONDS:
             result = model.transcribe_longform(
@@ -110,6 +136,7 @@ def _transcribe(
                 word_timestamps=True,
                 vad=_vad_from_spans(request["speech_spans"]),
                 fr_num_workers=0,
+                **({"fr_batch_size": 1} if resident is not None else {}),
             )
             method = "transcribe_longform"
             outputs = {name: _longform_output(head) for name, head in _heads(result).items()}
@@ -211,10 +238,108 @@ def _vad_from_spans(spans: object):
     return probabilities
 
 
+def source_files(source: Path) -> list[Path]:
+    files = sorted((source / "gigaam").glob("*.py")) + [source / "pyproject.toml"]
+    required = {source / "gigaam" / "__init__.py", source / "gigaam" / "model.py"}
+    if not required.issubset(files) or not all(stat.S_ISREG(p.stat().st_mode) for p in files):
+        raise ValueError("not a GigaAM source checkout")
+    return files
+
+
+def source_digest(source: Path, check) -> str:
+    digest = hashlib.sha256()
+    for path in source_files(source):
+        check()
+        relative = path.relative_to(source).as_posix().encode("utf-8")
+        for part in (relative, path.read_bytes()):
+            digest.update(len(part).to_bytes(8, "big"))
+            digest.update(part)
+    return digest.hexdigest()
+
+
+def _serve(config: Path) -> None:
+    """Один владелец, один запрос за раз. Без слушающего сокета и произвольных путей."""
+    os.umask(0o077)
+    signal.alarm(60)
+    worker_sha256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    settings = tomllib.loads(config.read_text(encoding="utf-8"))
+    cfg = settings["asr"]
+    if (cfg["engine"], cfg["model"], cfg["gigaam_device"]) != ("gigaam", "v4_rnnt", "cuda"):
+        raise ValueError("invalid CUDA configuration")
+    root = Path(settings["data_root"]).resolve() / "runs"
+    source, models = Path(cfg["gigaam_source"]), Path(cfg["gigaam_model_dir"])
+    hashes = {}
+    for name in MODEL_FILES:
+        with (models / name).open("rb") as f:
+            hashes[name] = hashlib.file_digest(f, "sha256").hexdigest()
+    identity = {
+        "files": hashes,
+        "tree": source_digest(source, lambda: None),
+        "worker_sha256": worker_sha256,
+        "environment": _identity(),
+    }
+    with socket.socket(fileno=os.dup(0)) as channel:
+        if channel.family != socket.AF_UNIX:
+            raise ValueError("local channel required")
+        model, _ = _load(source, models, True)
+        # ffmpeg открывает путь по имени. У безымянного файла нет остатка даже после SIGKILL.
+        with tempfile.TemporaryFile(dir=root.parent) as tmp:
+            with wave.open(tmp, "wb") as wav:
+                wav.setparams((1, 2, SAMPLE_RATE, 0, "NONE", ""))
+                wav.writeframes(bytes(SAMPLE_RATE * 2))
+            tmp.flush()
+            path = f"/proc/{os.getpid()}/fd/{tmp.fileno()}"
+            _heads(model.transcribe(path, word_timestamps=True))
+        channel.sendall(b"R")
+        signal.alarm(0)
+        with channel.makefile("rb") as requests:
+            while line := requests.readline(4097):
+                signal.alarm(180)
+                if len(line) > 4096 or not line.endswith(b"\n"):
+                    raise ValueError("invalid request size")
+                request = json.loads(line)
+                run = request["run"]
+                if not re.fullmatch("[a-f0-9]{32}", run):
+                    raise ValueError("invalid run")
+                if request["identity"] != identity:
+                    channel.sendall(b'{"error":"identity_mismatch"}\n')
+                    raise SystemExit(43)
+                folder = root / run / "asr"
+                audio, meta = folder / AUDIO_FILE, folder / REQUEST_FILE
+                if any(p.resolve() != p for p in (audio, meta)):
+                    raise ValueError("unexpected run path")
+                result = _transcribe(source, models, audio, meta, resident=model)
+                result.update(run=run, device="cuda", fp16_encoder=True)
+                data = json.dumps(result, ensure_ascii=False, allow_nan=False).encode()
+                if len(data) > MAX_OUTPUT_BYTES:
+                    raise ValueError("oversized response")
+                channel.sendall(data + b"\n")
+                del data, result, request, line
+                signal.alarm(0)
+
+
 def main() -> None:
     _offline()
     if len(sys.argv) < 2:
         raise ValueError("expected identity or transcribe")
+    if sys.argv[1] == "resident" and len(sys.argv) == 4:
+        # Изолированный Python не содержит пакета sound_scout; proc зависит только от stdlib.
+        sys.path.insert(0, str(Path(__file__).parent))
+        from proc import die_with_parent
+
+        sys.path.pop(0)
+        die_with_parent(int(sys.argv[3]))
+        try:
+            _serve(Path(sys.argv[2]))
+        except FileNotFoundError:
+            raise SystemExit(40) from None
+        except ImportError:
+            raise SystemExit(41) from None
+        except MemoryError:
+            raise SystemExit(42) from None
+        except Exception as error:
+            raise SystemExit(42 if type(error).__name__ == "OutOfMemoryError" else 44) from None
+        return
     if sys.argv[1] == "identity" and len(sys.argv) == 3:
         document = _identity()
     elif sys.argv[1] == "transcribe" and len(sys.argv) == 6:

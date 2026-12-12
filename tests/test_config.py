@@ -206,6 +206,20 @@ def test_asr_model_alone_leaves_revision_unset(write_config, minimal_toml: str) 
     assert load().asr == Asr(model="owner/model.v2-ru", revision=None)
 
 
+def test_gigaam_cuda_only_for_explicit_gigaam_engine(write_config, minimal_toml: str) -> None:
+    paths = (
+        '[asr]\nengine = "gigaam"\nmodel = "v4_rnnt"\n'
+        'gigaam_python = "/opt/python"\ngigaam_source = "/opt/src"\n'
+        'gigaam_model_dir = "/opt/models"\n'
+    )
+    write_config(minimal_toml + paths + 'gigaam_device = "cuda"\n')
+    assert load().asr.gigaam_device == "cuda"
+    for bad in (paths + 'gigaam_device = "auto"\n', '[asr]\ngigaam_device = "cuda"\n'):
+        write_config(minimal_toml + bad)
+        with pytest.raises(ConfigError):
+            load()
+
+
 def test_gigaam_selects_only_v4_rnnt_with_operator_paths(write_config, minimal_toml: str) -> None:
     write_config(
         minimal_toml

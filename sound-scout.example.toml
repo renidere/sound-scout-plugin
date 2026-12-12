@@ -59,6 +59,8 @@
 ## gigaam_python = "/path/to/gigaam/.venv/bin/python"
 ## gigaam_source = "/path/to/GigaAM"
 ## gigaam_model_dir = "/path/to/gigaam-models"
+# cuda требует постоянного worker с FP16 и локальной парой сокетов от приложения.
+## gigaam_device = "cpu"
 
 # Инженерные пределы версии (R02, R10, R11): вход, время обработки и ресурсы дочерних процессов.
 # `max_duration_seconds` задаёт и предел decoded samples: не больше

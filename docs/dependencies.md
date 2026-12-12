@@ -688,7 +688,7 @@ meta пишется в `survey/*.json` и `prepare.json` вне git.
 Git revision `323ca6982c2238f9a7dd728e769dce09e1bcb908`, лицензия MIT (`LICENSE`, SHA-256
 `d02ed0afc408cb4ed5eb34b233096ad8c3db8b6751cd9385276a6725dbf92925`). Модель `v4_rnnt`
 имеет контрольную ревизию по SHA-256 checkpoint ниже; оператор задаёт каталоги в `sound-scout.toml`.
-Код и модель работают только на CPU, без streaming, SSL и emotion recognition.
+По умолчанию модель работает на CPU. Режим CUDA описан ниже. Streaming, SSL и emotion recognition не используются.
 
 | Файл | Байт | SHA-256 | Лицензия |
 |---|---:|---|---|
@@ -716,3 +716,20 @@ Git revision `323ca6982c2238f9a7dd728e769dce09e1bcb908`, лицензия MIT (`
 | `hydra-core` | 1.3.8 | MIT |
 | `omegaconf` | 2.3.1 | BSD-3-Clause |
 | `tqdm` | 4.70.1 | MPL-2.0 и MIT |
+
+### 9.1. Постоянный процесс CUDA (Linux)
+
+Для `asr.gigaam_device = "cuda"` нужен отдельный Python с CUDA и приложение, которое управляет
+процессом. Проверены Python 3.13.17, драйвер NVIDIA 620.85.02, CUDA 13.2 и те же исходники и веса.
+Вместо двух CPU-сборок используются `torch` 2.15.0 (сборка `+cu132`) и `torchaudio` 2.11.1
+с лицензиями из таблицы выше. Имена, размеры и SHA-256 всех 21 колёс PyPI для этой замены —
+в `gigaam-cuda-wheels.json`. `cuda-bindings` и `cuda-pathfinder` — Apache-2.0, `triton` — MIT,
+библиотеки `nvidia-*` — NVIDIA Proprietary. У метапакета `cuda-toolkit` лицензия в METADATA
+не указана. Эти колёса не входят в окружение основного CLI.
+
+Приложение запускает `python -IB …/gigaam_worker.py resident CONFIG PARENT_PID` с одним концом
+локальной потоковой пары Unix на stdin. После байта `R` оно по очереди передаёт второй конец
+как stdin каждого `analyze` или `smoke asr` с той же конфигурацией. Отдельный сетевой порт не нужен.
+Перед запуском и до остановки приложение контролирует RSS и VRAM процесса вместо `RLIMIT_AS`.
+При сбое или отмене оно закрывает канал и останавливает процесс до удаления временных файлов.
+Обычный терминал не предоставляет этот канал. Для разовых запусков используй `cpu`.

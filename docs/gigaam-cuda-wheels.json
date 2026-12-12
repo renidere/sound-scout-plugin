@@ -1,0 +1,107 @@
+[
+  {
+    "filename": "cuda_bindings-13.5.1-cp313-cp313-manylinux_2_24_x86_64.manylinux_2_28_x86_64.whl",
+    "size": 8369949,
+    "sha256": "25aaf2c2fdd5ea901e6af1db09eb7e7b18d9829ba12ffcdbbee1f7023d75285d"
+  },
+  {
+    "filename": "cuda_pathfinder-1.9.1-py3-none-any.whl",
+    "size": 63462,
+    "sha256": "b743c132f90ad2d1e71d43fd28f31ebcde518f943e50fd44aca62b2a80d5230d"
+  },
+  {
+    "filename": "cuda_toolkit-13.2.2-py2.py3-none-any.whl",
+    "size": 2607,
+    "sha256": "d12edc1aad1356236a2ee10c0d794b1aff5d3e79bfeca54867c3bb8e5afd87b0"
+  },
+  {
+    "filename": "nvidia_cublas-13.4.1.3-py3-none-manylinux_2_27_x86_64.whl",
+    "size": 404870805,
+    "sha256": "a5917cb642cfb07f4a0231ee16aec7e2e0357d8cb8b1b78a0c9c68dba3e6afc7"
+  },
+  {
+    "filename": "nvidia_cuda_cccl-13.3.5.0.6-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+    "size": 4113651,
+    "sha256": "d5230098fa2df5021e1a00c0c4eee41797671a91119d31e892463e5ccf3ee326"
+  },
+  {
+    "filename": "nvidia_cuda_cupti-13.2.86-py3-none-manylinux_2_25_x86_64.whl",
+    "size": 11988600,
+    "sha256": "8fa29f15dd8336181f961764d9d95236fc6b931dd0c8fcf8cd70aab0c310b586"
+  },
+  {
+    "filename": "nvidia_cuda_nvrtc-13.2.86-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl",
+    "size": 47018468,
+    "sha256": "8111c5130e967b78222ea2124145f8efe9ce201b752b2579a2513100a53be1c5"
+  },
+  {
+    "filename": "nvidia_cuda_runtime-13.2.86-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+    "size": 2323576,
+    "sha256": "3498247680dfddce31bad102af7e3e26fc795342a3cac64722bb0fa95e7f60f0"
+  },
+  {
+    "filename": "nvidia_cudnn_cu13-9.26.0.51-py3-none-manylinux_2_27_x86_64.whl",
+    "size": 519150073,
+    "sha256": "9c976d539786698c71d6bcdbe2053b7485fae062ff7e1215d2f2ff67b1a2149a"
+  },
+  {
+    "filename": "nvidia_cufft-12.2.0.57-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+    "size": 218258101,
+    "sha256": "34da27fadf3979b0b042c43823f0530be8408b86df31ee0108e1ca0b621d4ef6"
+  },
+  {
+    "filename": "nvidia_cufile-1.17.1.22-py3-none-manylinux_2_27_x86_64.whl",
+    "size": 1387670,
+    "sha256": "87feaf8c3ad20d3d03a01933181801ff6892bace5c8f0b1e4b48f319d3e62d36"
+  },
+  {
+    "filename": "nvidia_cusolver-12.2.0.11-py3-none-manylinux_2_27_x86_64.whl",
+    "size": 227913465,
+    "sha256": "fab5778f6769947389a1a6abc07e635576825a08c0ffc68c3ae7f1392c794b42"
+  },
+  {
+    "filename": "nvidia_cusparse-12.7.10.12-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+    "size": 150999307,
+    "sha256": "25907c75e4db1581685f06f61cc6cdecc04611765516a52373e0a18ebd69fa00"
+  },
+  {
+    "filename": "nvidia_cusparselt_cu13-0.8.1-py3-none-manylinux2014_x86_64.whl",
+    "size": 170148586,
+    "sha256": "786ce87568c303fadb5afcc7102d454cd3040d75f6f8626f5db460d1871f4dd0"
+  },
+  {
+    "filename": "nvidia_nccl_cu13-2.30.7-py3-none-manylinux_2_18_x86_64.whl",
+    "size": 215965170,
+    "sha256": "cefa7fdb9710efd0f39c5f1be1d61ff6fc9a996c451265bd7fbdcf9455ed4b50"
+  },
+  {
+    "filename": "nvidia_nvjitlink-13.5.79-py3-none-manylinux2010_x86_64.manylinux_2_12_x86_64.whl",
+    "size": 47296552,
+    "sha256": "a5921ccc7a3b110952e60bfac6b4886d296f526d51c07beeef7e51113651dcf0"
+  },
+  {
+    "filename": "nvidia_nvshmem_cu13-3.7.2-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl",
+    "size": 135397797,
+    "sha256": "b9a4f843c62b5dded8ad33fd6d220e007dcd39f06cee549292f5ba14ce4c235c"
+  },
+  {
+    "filename": "nvidia_nvtx-13.2.86-py3-none-manylinux1_x86_64.manylinux_2_5_x86_64.whl",
+    "size": 153463,
+    "sha256": "968ce72baee2a01791c7d3254000eac81f24677b0b91c62d21b449a1f309c245"
+  },
+  {
+    "filename": "torch-2.15.0-cp313-cp313-manylinux_2_28_x86_64.whl",
+    "size": 539167086,
+    "sha256": "241fea2bac4ed8351307cd13eca5020fbe231f990891be299cf683897caebfbc"
+  },
+  {
+    "filename": "torchaudio-2.11.1-py3-none-manylinux_2_28_x86_64.whl",
+    "size": 1816417,
+    "sha256": "0173b5b51e1368aa88de3cbe4e98508b5e9df4d8d59356c4e1fbc830c96191ef"
+  },
+  {
+    "filename": "triton-3.9.0-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+    "size": 285674620,
+    "sha256": "5e52ab4e2f1d64f0ac494c9aa723697b793f81a91c4cae4c36608ca0bc4267bf"
+  }
+]

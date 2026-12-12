@@ -127,6 +127,7 @@ class Asr:
     gigaam_python: str | None = None
     gigaam_source: str | None = None
     gigaam_model_dir: str | None = None
+    gigaam_device: str = "cpu"
 
 
 @dataclass(frozen=True)
@@ -311,8 +312,11 @@ def _asr(value: object) -> Asr:
         missing = [f"asr.{name}" for name, path in paths.items() if path is None]
         if missing:
             raise ConfigError(f"GigaAM requires {', '.join(missing)}")
-        return Asr(model=GIGAAM_MODEL, engine=engine, **paths)
-    if any(path is not None for path in paths.values()):
+        device = table.get("gigaam_device", "cpu")
+        if device not in ("cpu", "cuda"):
+            raise ConfigError("asr.gigaam_device: expected cpu or cuda")
+        return Asr(model=GIGAAM_MODEL, engine=engine, gigaam_device=device, **paths)
+    if "gigaam_device" in table or any(path is not None for path in paths.values()):
         raise ConfigError("asr.gigaam_* fields require asr.engine = 'gigaam'")
     model = table.get("model", Asr().model)
     if not isinstance(model, str) or not MODEL_ID.fullmatch(model):

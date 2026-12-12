@@ -11,6 +11,7 @@ import json
 import math
 import os
 import re
+import socket
 import stat
 import threading
 import time
@@ -19,35 +20,19 @@ from pathlib import Path
 
 import numpy as np
 
-from sound_scout import guard, paths, proc
+from sound_scout import gigaam_worker, guard, paths, proc
 from sound_scout.config import MIB, Config
 from sound_scout.runs import Run
 
 ENGINE = "gigaam"
 MODEL_NAME = "v4_rnnt"
 IMPLEMENTATION = "gigaam.model.GigaAMDualASR"
-MODEL_FILES = (
-    "v4_rnnt.ckpt",
-    "v4_rnnt_raw_tokenizer.model",
-    "v4_rnnt_e2e_tokenizer.model",
-)
-RUNTIME_PACKAGES = (
-    "gigaam",
-    "torch",
-    "torchaudio",
-    "numpy",
-    "onnx",
-    "onnxruntime",
-    "soundfile",
-    "sentencepiece",
-    "hydra-core",
-    "omegaconf",
-    "tqdm",
-)
+MODEL_FILES = gigaam_worker.MODEL_FILES
+RUNTIME_PACKAGES = gigaam_worker.PACKAGES
 WORKER = Path(__file__).with_name("gigaam_worker.py")
-MAX_OUTPUT_BYTES = 8 * MIB
-AUDIO_FILE = "gigaam-input.npy"
-REQUEST_FILE = "gigaam-request.json"
+MAX_OUTPUT_BYTES = gigaam_worker.MAX_OUTPUT_BYTES
+AUDIO_FILE = gigaam_worker.AUDIO_FILE
+REQUEST_FILE = gigaam_worker.REQUEST_FILE
 IDENTITY_OUTPUT_BYTES = 64 * 1024
 IDENTITY_TIMEOUT_SECONDS = 30
 _REVISION = re.compile(r"[0-9a-f]{40}")
@@ -98,6 +83,10 @@ def probe(
         return empty, "asr.gigaam_model_dir is not an existing directory"
     try:
         cache_key = _probe_cache_key(python, source, models, revision)
+        worker_code = {}
+        if asr.gigaam_device == "cuda":
+            worker_code["worker_sha256"] = hashlib.sha256(WORKER.read_bytes()).hexdigest()
+            cache_key += (worker_code["worker_sha256"],)
     except (OSError, ValueError):
         return empty, "asr.gigaam_source or asr.gigaam_model_dir is not readable"
     with _PROBE_CACHE_LOCK:
@@ -128,6 +117,7 @@ def probe(
             "name": "GigaAM",
             "revision": revision,
             "tree_sha256": tree_sha256,
+            **worker_code,
         },
         "environment": environment,
     }
@@ -137,8 +127,48 @@ def probe(
     return result, reason
 
 
+def local_channel() -> socket.socket | None:
+    if not stat.S_ISSOCK(os.fstat(0).st_mode):
+        return None
+    channel = socket.socket(fileno=os.dup(0))
+    if channel.family != socket.AF_UNIX or channel.type != socket.SOCK_STREAM:
+        channel.close()
+        return None
+    return channel
+
+
+def _resident(config: Config, run_id: str, identity: dict) -> dict:
+    channel = local_channel()
+    if channel is None:
+        raise GigaAMError("CUDA requires a resident GigaAM worker on a local socket pair")
+    expected = {
+        "files": {k: v["sha256"] for k, v in identity["model"]["files"].items()},
+        "tree": identity["code"]["tree_sha256"],
+        "worker_sha256": identity["code"]["worker_sha256"],
+        "environment": identity["environment"],
+    }
+    with channel:
+        channel.settimeout(config.budgets.worker_deadline_seconds)
+        channel.sendall(json.dumps({"run": run_id, "identity": expected}).encode() + b"\n")
+        with channel.makefile("rb") as stream:
+            data = stream.readline(MAX_OUTPUT_BYTES + 2)
+    if not data.endswith(b"\n") or len(data) > MAX_OUTPUT_BYTES + 1:
+        raise GigaAMError("resident worker disconnected or returned an oversized response")
+    result = json.loads(data)
+    if result == {"error": "identity_mismatch"}:
+        raise GigaAMError("resident worker identity changed; restart required")
+    if (
+        result.get("run") != run_id
+        or result.get("device") != "cuda"
+        or result.get("fp16_encoder") is not True
+        or result.get("implementation") != IMPLEMENTATION
+    ):
+        raise GigaAMError("unexpected resident worker response")
+    return result
+
+
 def _run_transcription(config: Config, audio_path: Path, request_path: Path) -> dict[str, object]:
-    """Run one inference in the configured interpreter; no retries, service or network."""
+    """Run one isolated CPU inference."""
     os.environ.update(guard.OFFLINE_ENV)
     guard.disable_telemetry()
     python = _configured_path(config.asr.gigaam_python)
@@ -235,7 +265,12 @@ def transcribe(mono16k: np.ndarray, run: Run, config: Config):
             },
             config,
         )
-        document = _run_transcription(config, audio_path, request_path)
+        cuda = config.asr.gigaam_device == "cuda"
+        document = (
+            _resident(config, run.run_id, identity)
+            if cuda
+            else _run_transcription(config, audio_path, request_path)
+        )
         method = "transcribe_longform" if duration_s > 30.0 else "transcribe"
         if document.get("method") != method:
             raise GigaAMError(f"GigaAM used {document.get('method')!r}, expected {method!r}")
@@ -269,7 +304,7 @@ def transcribe(mono16k: np.ndarray, run: Run, config: Config):
             "revision": identity["model"]["revision"],
             "implementation": document.get("implementation"),
             "code_revision": identity["code"]["revision"],
-            "device": asr.DEVICE,
+            "device": config.asr.gigaam_device,
             "local_files_only": True,
         },
         "code": identity["code"],
@@ -279,8 +314,9 @@ def transcribe(mono16k: np.ndarray, run: Run, config: Config):
             "word_timestamps": True,
             "method": method,
             "longform_threshold_s": 30.0,
-            "device": asr.DEVICE,
-            "fp16_encoder": False,
+            "device": config.asr.gigaam_device,
+            "fp16_encoder": cuda,
+            **({"resident": True, "fr_batch_size": 1} if cuda else {}),
             "use_flash": False,
             "cpu_threads": 4,
             "longform_vad": "existing Silero VAD speech spans",
@@ -323,7 +359,8 @@ def transcribe(mono16k: np.ndarray, run: Run, config: Config):
             {"name": name, **identity["model"]["files"][name]}
             for name in sorted(identity["model"]["files"])
         ],
-        "device": asr.DEVICE,
+        "device": config.asr.gigaam_device,
+        **({"resident": True, "fp16_encoder": True} if cuda else {}),
         "local_files_only": True,
         "offline_env": {name: os.environ.get(name) for name in guard.OFFLINE_ENV},
         "network_guard_active": guard.network_guard_active(),
@@ -409,6 +446,8 @@ def write_smoke_receipt(transcription, config: Config, test: str, input_label: s
         raise doctor.ReceiptRejected(f"configured GigaAM runtime is unavailable: {reason}")
     if raw["model"]["revision"] != identity["model"]["revision"]:
         raise doctor.ReceiptRejected("transcription used a different GigaAM model")
+    if raw["model"]["device"] != config.asr.gigaam_device:
+        raise doctor.ReceiptRejected("transcription used a different GigaAM device")
     if raw["code"] != identity["code"] or raw["environment"] != identity["environment"]:
         raise doctor.ReceiptRejected("transcription used a different GigaAM code or environment")
     if transcription.flags:
@@ -538,16 +577,8 @@ def _source_revision(source: Path) -> str | None:
         return None
 
 
-def _source_files(source: Path) -> list[Path]:
-    files = sorted((source / "gigaam").glob("*.py")) + [source / "pyproject.toml"]
-    required = {source / "gigaam" / "__init__.py", source / "gigaam" / "model.py"}
-    if not required.issubset(files) or not all(_regular_file(path) for path in files):
-        raise ValueError("not a GigaAM source checkout")
-    return files
-
-
 def _probe_cache_key(python: Path, source: Path, models: Path, revision: str) -> tuple[object, ...]:
-    paths = [python, *_source_files(source), *(models / name for name in MODEL_FILES)]
+    paths = [python, *gigaam_worker.source_files(source), *(models / name for name in MODEL_FILES)]
 
     def token(path: Path) -> tuple[object, ...]:
         info = path.stat()
@@ -558,16 +589,12 @@ def _probe_cache_key(python: Path, source: Path, models: Path, revision: str) ->
 
 def _source_tree_sha256(source: Path, cancelled: Callable[[], bool] | None = None) -> str:
     """Hash the executable Python sources and manifest, including uncommitted code changes."""
-    digest = hashlib.sha256()
-    for path in _source_files(source):
+
+    def check() -> None:
         if cancelled is not None and cancelled():
             raise _ProbeStopped
-        relative = path.relative_to(source).as_posix().encode("utf-8")
-        content = path.read_bytes()
-        for part in (relative, content):
-            digest.update(len(part).to_bytes(8, "big"))
-            digest.update(part)
-    return digest.hexdigest()
+
+    return gigaam_worker.source_digest(source, check)
 
 
 def _sha256_file(path: Path, cancelled: Callable[[], bool] | None = None) -> str:
