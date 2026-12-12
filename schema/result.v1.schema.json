@@ -404,7 +404,8 @@
             { "type": "array", "items": { "$ref": "#/$defs/range" } },
             { "type": "object", "minProperties": 1, "additionalProperties": { "type": "number" } },
             { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/word_value" } },
-            { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/rate_value" } }
+            { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/rate_value" } },
+            { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/fragment_acoustics_value" } }
           ]
         },
         "unit": { "type": "string" },
@@ -434,6 +435,35 @@
         "speech_reason": { "$ref": "#/$defs/nullable_string" },
         "articulation_reason": { "$ref": "#/$defs/nullable_string" }
       }
+    },
+    "fragment_acoustics_value": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "start", "end", "rms_dbfs", "rms_reason", "f0_hz", "f0_reason", "delta_rms_db",
+        "delta_rms_reason", "delta_f0_hz", "delta_f0_reason", "word_refs", "word_reason"
+      ],
+      "properties": {
+        "start": { "type": "number", "minimum": 0 },
+        "end": { "type": "number" },
+        "rms_dbfs": { "$ref": "#/$defs/nullable_number" },
+        "rms_reason": { "enum": [null, "track_too_short", "no_speech_frames", "no_rms_frames"] },
+        "f0_hz": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+        "f0_reason": { "enum": [null, "track_too_short", "no_speech_frames", "no_voiced_frames"] },
+        "delta_rms_db": { "$ref": "#/$defs/nullable_number" },
+        "delta_rms_reason": { "$ref": "#/$defs/fragment_delta_reason" },
+        "delta_f0_hz": { "$ref": "#/$defs/nullable_number" },
+        "delta_f0_reason": { "$ref": "#/$defs/fragment_delta_reason" },
+        "word_refs": {
+          "type": ["array", "null"],
+          "minItems": 1,
+          "items": { "type": "integer", "minimum": 0 }
+        },
+        "word_reason": { "enum": [null, "word_prominence_unavailable", "no_overlapping_words"] }
+      }
+    },
+    "fragment_delta_reason": {
+      "enum": [null, "first_fragment", "current_unavailable", "previous_unavailable"]
     },
     "word_value": {
       "type": "object",

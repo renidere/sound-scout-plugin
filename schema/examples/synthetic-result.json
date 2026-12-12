@@ -45,7 +45,7 @@
     "input_modalities": ["text"],
     "audio_payload_sha256": null,
     "prompt_sha256": null,
-    "schema_sha256": "d4437de191aad951b74e505e8037fe70a28740e7a8805ae303e078facb5ef495",
+    "schema_sha256": "3bb8162c68c89b28dc68c053775043ac5fc0a4dc9cd1790c48e728788caa7a39",
     "transformations": [
       { "name": "resample", "settings": { "sample_rate": 16000, "channels": 1 } }
     ],

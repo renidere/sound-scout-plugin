@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 import re
+from decimal import Decimal
 from importlib.resources import files
 from pathlib import PurePosixPath, PureWindowsPath
 
@@ -47,7 +48,12 @@ SOUND_CATEGORIES = (
 MEASUREMENT_CATEGORIES = ("tempo", "level", "pitch_range", "pause_length")
 WORD_MEASUREMENT = "word_prominence"
 RATE_MEASUREMENT = "speech_rates"
+FRAGMENT_MEASUREMENT = "fragment_acoustics"
 FRAGMENT_GAP_MS = 800
+FRAGMENT_DELTAS = (
+    ("rms_dbfs", "delta_rms_db", "delta_rms_reason"),
+    ("f0_hz", "delta_f0_hz", "delta_f0_reason"),
+)
 TRANSCRIPT_CATEGORIES = ("filler_words", "content")
 CATEGORY_BASES = {
     **dict.fromkeys(SOUND_CATEGORIES, ("audio_model_observation", "human_verified")),
@@ -542,8 +548,11 @@ def _measurement_errors(result: dict) -> list[str]:
         if measurement["value"] is None and not _text(measurement["reason"])
     ]
     artifacts = {artifact["id"]: artifact for artifact in result["artifacts"]}
+    word_entries = [m for m in result["measurements"] if m["name"] == WORD_MEASUREMENT]
     rates_seen = False
+    fragments_seen = False
     for i, measurement in enumerate(result["measurements"]):
+        path = f"$.measurements[{i}]"
         values = measurement["value"]
         if measurement["name"] == RATE_MEASUREMENT:
             if rates_seen:
@@ -554,6 +563,13 @@ def _measurement_errors(result: dict) -> list[str]:
             )
         elif isinstance(values, list) and values and "scope" in values[0]:
             errors.append(f"$.measurements[{i}].name: rate rows require {RATE_MEASUREMENT}")
+        if measurement["name"] == FRAGMENT_MEASUREMENT:
+            if fragments_seen:
+                errors.append(f"{path}: duplicate {FRAGMENT_MEASUREMENT}")
+            fragments_seen = True
+            errors += _fragment_errors(measurement, path, word_entries)
+        elif isinstance(values, list) and values and "word_refs" in values[0]:
+            errors.append(f"{path}.name: fragment rows require {FRAGMENT_MEASUREMENT}")
         if (
             measurement["name"] == WORD_MEASUREMENT
             and isinstance(values, list)
@@ -621,6 +637,97 @@ def _rate_errors(measurement: dict, path: str, duration: float) -> list[str]:
                     errors.append(f"{prefix}.{rate}_wpm: inconsistent word count or duration")
     if not math.isclose(rows[0]["speech_s"] or 0, math.fsum(r["speech_s"] or 0 for r in rows[1:])):
         errors.append(f"{path}.value: speech duration must match the fragments")
+    return errors
+
+
+def fragment_delta(
+    row: dict, previous: dict | None, metric: str
+) -> tuple[float | None, str | None]:
+    if previous is None:
+        return None, "first_fragment"
+    if row[metric] is None:
+        return None, "current_unavailable"
+    if previous[metric] is None:
+        return None, "previous_unavailable"
+    return row[metric] - previous[metric], None
+
+
+def _fragment_errors(measurement: dict, path: str, word_entries: list[dict]) -> list[str]:
+    errors = []
+    if measurement["unit"] != "mixed" or "validation" in measurement:
+        errors.append(f"{path}: fragment_acoustics requires mixed units and no validation")
+    rows = measurement["value"]
+    if rows is None:
+        if measurement["reason"] not in ("vad_unavailable", "no_speech"):
+            errors.append(
+                f"{path}.reason: null fragment_acoustics requires vad_unavailable/no_speech"
+            )
+        return errors
+    if not isinstance(rows, list) or not rows or "word_refs" not in rows[0]:
+        return [*errors, f"{path}.value: fragment_acoustics requires fragment rows"]
+    if measurement["reason"] is not None:
+        errors.append(f"{path}.reason: must be null with fragment rows")
+    if len(word_entries) > 1:
+        errors.append(f"{path}: word_prominence source must be unique")
+    words = word_entries[0]["value"] if word_entries else None
+    if word_entries and (
+        not isinstance(words, list) or not words or "transcript_ref" not in words[0]
+    ):
+        errors.append(f"{path}: word_prominence source must contain word rows")
+        words = None
+
+    assigned: set[int] = set()
+    previous = None
+    for i, row in enumerate(rows):
+        prefix = f"{path}.value[{i}]"
+        if previous is not None:
+            gap = Decimal(str(row["start"])) - Decimal(str(previous["end"]))
+            if gap * 1000 < FRAGMENT_GAP_MS:
+                errors.append(f"{prefix}: fragments must be ordered and separated by >= 800 ms")
+        for value_key, reason_key in (("rms_dbfs", "rms_reason"), ("f0_hz", "f0_reason")):
+            if (row[value_key] is None) != (row[reason_key] is not None):
+                errors.append(f"{prefix}.{reason_key}: required exactly when {value_key} is null")
+        for metric, delta_key, reason_key in FRAGMENT_DELTAS:
+            try:
+                expected, reason = fragment_delta(row, previous, metric)
+            except OverflowError:
+                errors.append(f"{prefix}.{delta_key}: difference is out of range")
+                continue
+            if row[delta_key] != expected:
+                errors.append(f"{prefix}.{delta_key}: inconsistent adjacent fragment difference")
+            if row[reason_key] != reason:
+                errors.append(f"{prefix}.{reason_key}: inconsistent adjacent fragment reason")
+        errors += _fragment_word_errors(row, prefix, words, assigned)
+        previous = row
+    return errors
+
+
+def _fragment_word_errors(
+    row: dict, path: str, words: list[dict] | None, assigned: set[int]
+) -> list[str]:
+    refs = row["word_refs"]
+    if refs is None:
+        reason = "word_prominence_unavailable" if words is None else "no_overlapping_words"
+        return [] if row["word_reason"] == reason else [f"{path}.word_reason: expected {reason}"]
+    errors = []
+    if row["word_reason"] is not None:
+        errors.append(f"{path}.word_reason: must be null with word references")
+    if words is None:
+        return [*errors, f"{path}.word_refs: requires word_prominence"]
+    last = -1
+    for index in refs:
+        if index <= last:
+            errors.append(f"{path}.word_refs: indices must be in increasing order")
+        last = index
+        if index >= len(words):
+            errors.append(f"{path}.word_refs: index outside word_prominence.value")
+            continue
+        if index in assigned:
+            errors.append(f"{path}.word_refs: word assigned more than once")
+        assigned.add(index)
+        word = words[int(index)]
+        if max(row["start"], word["start"]) >= min(row["end"], word["end"]):
+            errors.append(f"{path}.word_refs: word must overlap its fragment")
     return errors
 
 

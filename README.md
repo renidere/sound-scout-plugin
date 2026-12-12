@@ -297,6 +297,13 @@ run-каталога и трассировку. Stdout содержит толь
 Для пропуска смотри `speech_reason` или `articulation_reason`.
 [Правило границ и подсчёта слов](docs/decisions/0040-speech-fragments.md).
 
+Слой `measurements` добавляет `fragment_acoustics` в те же файлы, в том числе без `content`.
+Строка фрагмента содержит исходные `start`/`end`, медианы кадров речи `rms_dbfs` и `f0_hz`,
+а также разности с предыдущим фрагментом `delta_rms_db` и `delta_f0_hz`. `word_refs` содержит
+индексы строк `word_prominence.value` с нуля. Значения слов сравнимы только внутри исходного
+сегмента ASR. Причину пропуска смотри в поле `reason` или `*_reason`.
+[Правила расчёта и ограничения](https://github.com/renidere/sound-scout-plugin/issues/225#issuecomment-7657387051).
+
 При `asr.engine = "gigaam"` запрос `content` и `measurements` добавляет `pause_spans` в
 `measurements[]`. Для этого положи локальный [vad.ckpt издателя GigaAM](https://cdn.chatwm.opensmodel.sberdevices.ru/GigaAM/vad.ckpt)
 в `asr.gigaam_model_dir` (MIT, 5 417 979 байт, SHA-256

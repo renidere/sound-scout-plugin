@@ -88,6 +88,7 @@ from sound_scout import (
     comparison,
     doctor,
     findings,
+    fragment_acoustics,
     gigaam,
     gigaam_candidates,
     guard,
@@ -139,6 +140,7 @@ NETWORK_DENIED = "network_denied"
 ASR_FAILED = "asr_failed"
 WORD_PROMINENCE_FAILED = "word_prominence_failed"
 SPEECH_RATES_FAILED = "speech_rates_failed"
+FRAGMENT_ACOUSTICS_FAILED = "fragment_acoustics_failed"
 NO_BACKEND_REASON = "backend = none: audio backend не выбран (Gate 0)"
 NOT_REQUESTED_REASON = "слой не запрошен"
 CANCELLED_REASON = "отменён"
@@ -686,7 +688,8 @@ def _acoustics_stage(prepared: _Prepared, run: runs.Run, asr_record: dict | None
             measured = acoustics.measure(prepared.mono, prepared.source.probe.sample_rate)
     except Exception as error:
         return stage.failed(error)
-    stage.fragment["measurements"] = measured["measurements"]
+    entries = stage.fragment["measurements"] = measured["measurements"]
+    spans = next((m["value"] for m in entries if m["name"] == "speech_spans"), None)
     vad = asr_record["fragment"].get("gigaam_vad") if asr_record is not None else None
     if vad is not None:
         stage.fragment["measurements"].append(
@@ -705,8 +708,6 @@ def _acoustics_stage(prepared: _Prepared, run: runs.Run, asr_record: dict | None
     if asr_record is not None:
         try:
             with stage.step(rates.NAME):
-                entries = stage.fragment["measurements"]
-                spans = next((m["value"] for m in entries if m["name"] == "speech_spans"), None)
                 entries.append(rates.measure_rates(raw, spans, prepared.source.duration_s))
         except Exception as error:
             stage.error(SPEECH_RATES_FAILED, f"{type(error).__name__}: {error}")
@@ -714,6 +715,24 @@ def _acoustics_stage(prepared: _Prepared, run: runs.Run, asr_record: dict | None
                 f"{rates.NAME} не получены: сбой расчёта ({type(error).__name__}), "
                 f"код {SPEECH_RATES_FAILED}"
             )
+    try:
+        with stage.step(fragment_acoustics.NAME):
+            words = next((m for m in entries if m["name"] == prominence.NAME), None)
+            entries.append(
+                fragment_acoustics.measure_fragments(
+                    prepared.mono,
+                    prepared.source.probe.sample_rate,
+                    spans,
+                    prepared.source.duration_s,
+                    words,
+                )
+            )
+    except Exception as error:
+        stage.error(FRAGMENT_ACOUSTICS_FAILED, f"{type(error).__name__}: {error}")
+        stage.fragment.setdefault("limitations", []).append(
+            f"{fragment_acoustics.NAME} не получено: сбой расчёта ({type(error).__name__}), "
+            f"код {FRAGMENT_ACOUSTICS_FAILED}"
+        )
     return stage.done(measured["status"], measured["reason"])
 
 

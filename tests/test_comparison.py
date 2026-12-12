@@ -268,8 +268,8 @@ def test_improved_needs_an_issue_in_a_and_none_in_b_and_carries_both_attempts(
     assert not any(text.startswith("попытка") for text in result["limitations"])
 
 
-@pytest.mark.parametrize("name", ["word_prominence", "speech_rates"])
-def test_word_measurements_do_not_change_the_verdict(config: Config, make_attempt, name) -> None:
+@pytest.mark.parametrize("name", ["word_prominence", "speech_rates", "fragment_acoustics"])
+def test_extra_measurements_do_not_change_the_verdict(config: Config, make_attempt, name) -> None:
     run_a = make_attempt(observations=(STRESS,))
     run_b = make_attempt(observations=(NEUTRAL_STRESS,), frequency=230.0)
     with_entry = app.compare(run_a, run_b, "emphasis_on:мыла", config).result
@@ -280,6 +280,13 @@ def test_word_measurements_do_not_change_the_verdict(config: Config, make_attemp
 
         def drop(result: dict) -> None:
             result["measurements"] = [m for m in result["measurements"] if m["name"] != name]
+            if name == "word_prominence":
+                [fragments] = [
+                    m for m in result["measurements"] if m["name"] == "fragment_acoustics"
+                ]
+                fragments["settings"]["word_time_source"] = None
+                for row in fragments["value"]:
+                    row.update(word_refs=None, word_reason="word_prominence_unavailable")
 
         rewrite_json(path, drop)
 

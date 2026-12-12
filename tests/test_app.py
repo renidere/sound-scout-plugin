@@ -34,6 +34,7 @@ from sound_scout import (
     channels,
     doctor,
     findings,
+    fragment_acoustics,
     proc,
     report,
     review,
@@ -45,6 +46,7 @@ from sound_scout.config import Asr, Budgets, Config
 from sound_scout.review import BackendDescription, RawReviewResponse, ReviewRequest
 from tests.conftest import WavFactory
 from tests.test_asr import FakeModel, segment, word
+from tests.test_fragment_acoustics import tone
 from tests.test_ingest import write_wav
 from tests.test_proc import process_gone
 from tests.test_prominence import utterance
@@ -1279,7 +1281,9 @@ def test_without_f0_there_is_no_word_prominence_and_the_stage_keeps_its_status(
     assert [m["name"] for m in record["fragment"]["measurements"]] == [
         *acoustics.MEASUREMENT_NAMES,
         "speech_rates",
+        "fragment_acoustics",
     ]
+    assert record["fragment"]["measurements"][-1]["reason"] == "no_speech"
     [row] = speech_rates(record["fragment"])["value"]
     assert row["speech_wpm"] == 120 and row["word_count"] == 2
     assert row["articulation_wpm"] is None and row["articulation_reason"] == "no_speech"
@@ -1368,6 +1372,157 @@ def test_measurements_that_are_not_completed_give_no_word_prominence(
     assert record["fragment"]["limitations"] == [
         "word_prominence не посчитан: этап acoustics unavailable: onnxruntime is not installed"
     ]
+    entry = next(m for m in record["fragment"]["measurements"] if m["name"] == "fragment_acoustics")
+    assert (entry["value"], entry["reason"]) == (None, "vad_unavailable")
+
+
+@pytest.mark.parametrize("with_content", [True, False], ids=["content", "measurements-only"])
+def test_fragment_acoustics_saved_by_analyze(tmp_path, monkeypatch, with_content):
+    config, _ = fake_asr(tmp_path, monkeypatch)
+    watch_transitions(monkeypatch)
+    samples = np.concatenate([tone(0.64, 0.1, 150), np.zeros(12_800), tone(0.86, 0.2, 225)])
+    wav = write_wav(config.allowed_roots[0] / "fragment-control.wav", np.round(samples * 32767))
+    model = FakeModel(
+        [
+            segment(
+                0.1,
+                1.8,
+                "Первый — второй",
+                [word(0.15, 0.48, " Первый"), word(0.5, 0.6, " —"), word(1.48, 1.75, " второй")],
+            ),
+            segment(
+                1.8,
+                2.21,
+                "Третий четвёртый",
+                [word(1.8, 2.0, " Третий"), word(2, 2.21, " четвёртый")],
+            ),
+        ]
+    )
+    monkeypatch.setattr(app.asr, "_load_model", lambda _: model)
+    spans = [{"start": 0.1, "end": 0.64}, {"start": 1.44, "end": 2.21}]
+    vad_lengths = []
+
+    def supplied_spans(mono, rate):
+        vad_lengths.append(mono.size)
+        if mono.size == samples.size:
+            return spans
+        return [{"start": 0, "end": mono.size / rate}]
+
+    monkeypatch.setattr(acoustics, "speech_activity", supplied_spans)
+    layers = ("content", "measurements") if with_content else ("measurements",)
+    request = AnalyzeRequest(str(wav), request_id="fragment-control", layers=layers)
+    analysis = analyze(request, config)
+    result_path = analysis.run.path / "result.json"
+    original = result_path.read_bytes()
+    saved = json.loads(original)
+    assert saved == analysis.result
+    findings.validate(saved, run=analysis.run)
+    [entry] = [m for m in saved["measurements"] if m["name"] == fragment_acoustics.NAME]
+    first, second = entry["value"]
+    assert [(row["start"], row["end"]) for row in entry["value"]] == [(0.1, 0.64), (1.44, 2.21)]
+    assert second["delta_rms_db"] == pytest.approx(6.02, abs=0.1)
+    assert second["delta_f0_hz"] == pytest.approx(75, abs=0.5)
+    assert saved["findings"] == saved["unlocalized"] == []
+    assert all(
+        saved["assessment_status"][name]["status"] == "not_assessed"
+        for name in ("diction", "prosody")
+    )
+    assert saved["stages"]["acoustics"]["status"] == "completed"
+    if with_content:
+        [words] = word_prominence(saved)
+        assert first["word_refs"] == [0, 1] and second["word_refs"] == [2, 3, 4]
+        punctuation = words["value"][first["word_refs"][1]]
+        assert (punctuation["value"], punctuation["reason"]) == (None, "no_letters")
+        artifact_id = saved["transcript"]["raw"]["artifact_ref"]
+        [artifact] = [a for a in saved["artifacts"] if a["id"] == artifact_id]
+        assert artifact["path"] == "asr/raw.json"
+        raw_path = analysis.run.path / artifact["path"]
+        assert sha256_of(raw_path) == artifact["sha256"]
+        raw = json.loads(raw_path.read_bytes())
+        raw_words = [
+            (f"$.segments[{i}].words[{j}]", word["start"], word["end"])
+            for i, segment in enumerate(raw["segments"])
+            for j, word in enumerate(segment["words"])
+        ]
+        referenced_words = [
+            (row["transcript_ref"]["pointer"], row["start"], row["end"])
+            for row in words["value"]
+            if row["transcript_ref"]["artifact_ref"] == artifact_id
+        ]
+        assert referenced_words == raw_words
+        assert raw_words == [
+            ("$.segments[0].words[0]", 0.15, 0.48),
+            ("$.segments[0].words[1]", 0.5, 0.6),
+            ("$.segments[0].words[2]", 1.48, 1.75),
+            ("$.segments[1].words[0]", 1.8, 2.0),
+            ("$.segments[1].words[1]", 2.0, 2.21),
+        ]
+        assert (words["value"][0]["value"], words["value"][2]["value"]) == pytest.approx((-1, 1))
+        assert words["settings"]["normalization_unit"] == "trusted_asr_segment"
+        assert len(model.calls) == 1
+        # Штатные вызовы: ASR, акустика записи и два среза индекса слов.
+        assert vad_lengths == [samples.size, samples.size, 27_200, 6_560]
+    else:
+        assert not model.calls and vad_lengths == [samples.size]
+        assert not (analysis.run.path / "asr/raw.json").exists()
+        assert first["word_refs"] is None and first["word_reason"] == "word_prominence_unavailable"
+        assert prominence_limitations(saved) and word_prominence(saved) == []
+
+        legacy = saved | {
+            "measurements": [m for m in saved["measurements"] if m is not entry],
+            "provenance": saved["provenance"]
+            | {"schema_sha256": "d4437de191aad951b74e505e8037fe70a28740e7a8805ae303e078facb5ef495"},
+        }
+        findings.validate(legacy, run=analysis.run)
+        assert report.compact(legacy) == report.compact(saved)
+        result_path.write_text(json.dumps(legacy), encoding="utf-8")
+        before = sha256_of(result_path)
+        cached = analyze(request, config)
+        assert cached.reused and cached.run.run_id == analysis.run.run_id
+        assert cached.result == legacy and sha256_of(result_path) == before
+        assert not model.calls and vad_lengths == [samples.size]
+        result_path.write_bytes(original)
+    markdown = (analysis.run.path / "report.md").read_text(encoding="utf-8")
+    assert "Фрагмент 1.44–2.21 с" in markdown and "Δ уровня — +6.02 дБ" in markdown
+    assert (
+        "Δ F0 — +75." in markdown and "сравнимы только внутри одного исходного сегмента" in markdown
+    )
+    assert ("ссылок на слова — 3" if with_content else "индекс слов недоступен") in markdown
+    assert "границы фрагментов не обозначают границы фраз" in markdown
+    assert "Они не подтверждают смысловой акцент." in markdown
+    assert "fragment_acoustics" not in json.dumps(report.compact(saved))
+
+
+def test_fragment_track_failure_keeps_base_measurements_but_cancellation_passes(
+    tmp_path, monkeypatch
+):
+    inputs = acoustics_inputs(tmp_path, tone(1, 0.1, 150), [])
+    monkeypatch.setattr(acoustics, "speech_activity", lambda *_: [{"start": 0, "end": 1}])
+    real_track = acoustics.acoustic_track
+    calls = 0
+
+    def fail_additional_track(*args):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise ValueError("unexpected track error")
+        return real_track(*args)
+
+    monkeypatch.setattr(acoustics, "acoustic_track", fail_additional_track)
+    record = app._acoustics_stage(*inputs)
+    assert calls == 2 and record["entry"]["status"] == "completed"
+    assert [error["code"] for error in record["errors"]] == [app.FRAGMENT_ACOUSTICS_FAILED]
+    entries = {m["name"]: m for m in record["fragment"]["measurements"]}
+    assert entries["rms_dbfs"]["value"] is not None and "speech_rates" in entries
+    assert fragment_acoustics.NAME not in entries
+    assert app.FRAGMENT_ACOUSTICS_FAILED in record["fragment"]["limitations"][-1]
+
+    def cancel(*args):
+        raise app.WorkerStopped
+
+    monkeypatch.setattr(fragment_acoustics, "measure_fragments", cancel)
+    with pytest.raises(app.WorkerStopped):
+        app._acoustics_stage(*inputs)
 
 
 def test_a_confident_phrase_over_silence_reaches_the_result_only_as_an_interval(

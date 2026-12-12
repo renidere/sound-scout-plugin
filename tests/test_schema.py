@@ -1036,3 +1036,107 @@ def test_fragments_must_be_ordered_and_separated(doc):
     rows = rate_entry(doc)["value"]
     rows.append(rows[1].copy())
     assert_rejected(doc, "fragments must be ordered")
+
+
+@pytest.fixture
+def fragment_entry(doc):
+    words = word_entry(doc)["value"]
+    words[0].update(start=2.9, end=4.2)
+    entry = {
+        "name": "fragment_acoustics",
+        "unit": "mixed",
+        "method": "synthetic",
+        "settings": {},
+        "limitations": [],
+        "reason": None,
+        "value": [
+            {
+                "start": 2.8,
+                "end": 3.2,
+                "rms_dbfs": -20,
+                "rms_reason": None,
+                "f0_hz": 150,
+                "f0_reason": None,
+                "delta_rms_db": None,
+                "delta_rms_reason": "first_fragment",
+                "delta_f0_hz": None,
+                "delta_f0_reason": "first_fragment",
+                "word_refs": [0],
+                "word_reason": None,
+            },
+            {
+                "start": 4,
+                "end": 5,
+                "rms_dbfs": -14,
+                "rms_reason": None,
+                "f0_hz": 150,
+                "f0_reason": None,
+                "delta_rms_db": 6,
+                "delta_rms_reason": None,
+                "delta_f0_hz": 0,
+                "delta_f0_reason": None,
+                "word_refs": None,
+                "word_reason": "no_overlapping_words",
+            },
+        ],
+    }
+    doc["measurements"].append(entry)
+    validate(doc)
+    return entry
+
+
+@pytest.mark.parametrize(
+    ("change", "error"),
+    [
+        ({"name": "other"}, "fragment rows require fragment_acoustics"),
+        ({"unit": "dBFS"}, "requires mixed units"),
+        ({"value": [{"start": 0, "end": 1}]}, "requires fragment rows"),
+        ({"value": None, "reason": "other"}, "requires vad_unavailable/no_speech"),
+        ({"reason": "no_speech"}, "must be null with fragment rows"),
+    ],
+)
+def test_fragment_measurement_form_matches_its_name(doc, fragment_entry, change, error):
+    fragment_entry.update(change)
+    assert_rejected(doc, error)
+
+
+@pytest.mark.parametrize(
+    ("row", "change", "error"),
+    [
+        (1, {"start": 3.9999999}, "ordered and separated"),
+        (1, {"end": 13}, "exceeds source duration"),
+        (0, {"extra": "forbidden"}, "must be a valid nullable number"),
+        (0, {"rms_dbfs": float("inf")}, ".rms_dbfs: NaN/Infinity"),
+        (0, {"f0_hz": None}, "f0_reason: required exactly when"),
+        (0, {"rms_reason": "no_rms_frames"}, "rms_reason: required exactly when"),
+        (0, {"delta_rms_reason": "current_unavailable"}, "delta_rms_reason: inconsistent"),
+        (1, {"delta_rms_db": 5}, "delta_rms_db: inconsistent"),
+        (
+            1,
+            {"delta_f0_hz": None, "delta_f0_reason": "previous_unavailable"},
+            "delta_f0_hz: inconsistent",
+        ),
+        (0, {"word_refs": [3]}, "index outside word_prominence.value"),
+        (0, {"word_refs": [1]}, "word must overlap its fragment"),
+        (
+            0,
+            {"word_refs": [0], "word_reason": "no_overlapping_words"},
+            "must be null with word references",
+        ),
+        (1, {"word_refs": [0], "word_reason": None}, "word assigned more than once"),
+        (1, {"word_reason": "word_prominence_unavailable"}, "expected no_overlapping_words"),
+    ],
+)
+def test_fragment_rows_reject_inconsistent_nulls_deltas_and_links(
+    doc, fragment_entry, row, change, error
+):
+    fragment_entry["value"][row].update(change)
+    assert_rejected(doc, error)
+
+
+def test_fragment_measurement_requires_unique_entry_and_link_source(doc, fragment_entry):
+    doc["measurements"].append(deepcopy(fragment_entry))
+    assert_rejected(doc, "duplicate fragment_acoustics")
+    doc["measurements"].pop()
+    doc["measurements"].remove(word_entry(doc))
+    assert_rejected(doc, "word_refs: requires word_prominence")

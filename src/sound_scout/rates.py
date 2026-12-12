@@ -1,6 +1,7 @@
 """Темп записи и фрагментов по готовым интервалам Silero и словам ASR (0040)."""
 
 import math
+from bisect import bisect_right
 from decimal import Decimal
 
 from sound_scout import asr, gigaam, prominence, schema
@@ -46,13 +47,14 @@ def speech_fragments(spans: list[dict], duration_s: float) -> list[dict]:
     return fragments
 
 
-def _overlaps(interval: tuple[float, float], fragments: list[dict]):
+def fragment_overlaps(interval: tuple[float, float], fragments: list[dict], ends: list[float]):
+    """Положительные пересечения в порядке фрагментов, с точными десятичными разностями."""
     start, end = interval
-    for i, fragment in enumerate(fragments):
+    for i in range(bisect_right(ends, start), len(fragments)):
+        fragment = fragments[i]
         if fragment["start"] >= end:
             break
-        if fragment["end"] > start:
-            yield i, _seconds(max(start, fragment["start"]), min(end, fragment["end"]))
+        yield i, _seconds(max(start, fragment["start"]), min(end, fragment["end"]))
 
 
 def _counts(
@@ -67,6 +69,7 @@ def _counts(
     counts = [0] * (1 + len(fragments))
     missing, invalid = set(), set()
     skipped = outside = 0
+    ends = [fragment["end"] for fragment in fragments]
     for segment in trusted:
         words = segment.get("words")
         if not isinstance(words, list) or any(
@@ -74,7 +77,7 @@ def _counts(
         ):
             missing.add(0)
             interval = _interval(segment, duration_s) or (0, duration_s)
-            missing.update(i + 1 for i, _ in _overlaps(interval, fragments))
+            missing.update(i + 1 for i, _ in fragment_overlaps(interval, fragments, ends))
             continue
         for word in words:
             if not prominence.normalize(word["word"]):
@@ -84,11 +87,13 @@ def _counts(
                 skipped += 1
                 invalid.add(0)
                 affected = _interval(segment, duration_s) or (0, duration_s)
-                invalid.update(i + 1 for i, _ in _overlaps(affected, fragments))
+                invalid.update(i + 1 for i, _ in fragment_overlaps(affected, fragments, ends))
                 continue
             counts[0] += 1
             # max оставляет первое из равных пересечений.
-            best = max(_overlaps(interval, fragments), key=lambda pair: pair[1], default=None)
+            best = max(
+                fragment_overlaps(interval, fragments, ends), key=lambda pair: pair[1], default=None
+            )
             if best is None:
                 outside += 1
             else:

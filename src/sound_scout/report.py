@@ -119,6 +119,19 @@ _GIGAAM_CANDIDATE_REASONS = {
     "work_limit": "превышен предел числа сегментов и слов",
     "deadline": "истёк лимит времени",
 }
+_FRAGMENT_REASONS = {
+    "vad_unavailable": "Silero недоступен",
+    "no_speech": "Silero не обнаружил фрагментов речи",
+    "no_speech_frames": "нет кадров с центром на участке речи",
+    "no_rms_frames": "нет кадров речи с конечным уровнем",
+    "no_voiced_frames": "нет озвученных кадров речи с измеренным F0",
+    "track_too_short": "запись слишком коротка для акустического трека",
+    "first_fragment": "первый фрагмент",
+    "current_unavailable": "нет значения в текущем фрагменте",
+    "previous_unavailable": "нет значения в предыдущем фрагменте",
+    "word_prominence_unavailable": "индекс слов недоступен",
+    "no_overlapping_words": "нет назначенных слов",
+}
 
 
 class ReportError(Exception):
@@ -302,6 +315,9 @@ def render(result: dict) -> str:
             continue
         if m["name"] == schema.RATE_MEASUREMENT:
             lines += _rate_lines(m)
+            continue
+        if m["name"] == schema.FRAGMENT_MEASUREMENT:
+            lines += _fragment_lines(m)
             continue
         if value is None:
             shown = f"не получено: {m['reason']}"
@@ -487,6 +503,36 @@ def _word_prominence_lines(m: dict) -> list[str]:
         + ". Значения по словам — в `result.json`."
         + (f" Проверка: `{validation}`." if validation else "")
     ]
+    return lines + [f"  - ограничение: {text}" for text in m["limitations"]]
+
+
+def _fragment_text(value: float | None, reason: str | None, unit: str, *, signed=False) -> str:
+    if value is None:
+        return "нет данных: " + _FRAGMENT_REASONS[reason]
+    return f"{value:{'+z.2f' if signed else '.2f'}} {unit}"
+
+
+def _fragment_lines(m: dict) -> list[str]:
+    lines = [
+        "- `fragment_acoustics`: правило v1 (0040). Разрыв Silero от "
+        f"{schema.FRAGMENT_GAP_MS} мс разделяет фрагменты. Медианы RMS и F0 по кадрам речи. "
+        "Δ — разность с предыдущим фрагментом."
+    ]
+    if m["value"] is None:
+        lines.append(f"  - нет данных: {_FRAGMENT_REASONS[m['reason']]}.")
+    for row in m["value"] or []:
+        level = _fragment_text(row["rms_dbfs"], row["rms_reason"], "dBFS")
+        pitch = _fragment_text(row["f0_hz"], row["f0_reason"], "Гц")
+        delta_level = _fragment_text(
+            row["delta_rms_db"], row["delta_rms_reason"], "дБ", signed=True
+        )
+        delta_pitch = _fragment_text(row["delta_f0_hz"], row["delta_f0_reason"], "Гц", signed=True)
+        refs = row["word_refs"]
+        words = str(len(refs)) if refs else "нет данных: " + _FRAGMENT_REASONS[row["word_reason"]]
+        lines.append(
+            f"  - Фрагмент {_span(row)}: RMS — {level}; F0 — {pitch}; "
+            f"Δ уровня — {delta_level}; Δ F0 — {delta_pitch}; ссылок на слова — {words}."
+        )
     return lines + [f"  - ограничение: {text}" for text in m["limitations"]]
 
 

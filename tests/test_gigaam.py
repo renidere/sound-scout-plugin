@@ -549,6 +549,8 @@ def test_pause_spans_saved_from_native_vad_only(
     assert (first["start"], first["end"], first["word_count"]) == (0.1, 0.6, 1)
     assert (second["start"], second["end"], second["word_count"]) == (1.4, 1.9, 0)
     assert second["speech_wpm"] is None and second["speech_reason"] == "no_trusted_words"
+    [fragments] = [m for m in saved["measurements"] if m["name"] == "fragment_acoustics"]
+    assert [{"start": row["start"], "end": row["end"]} for row in fragments["value"]] == measured
     assert calls == [32000, 32000, 12000]  # ASR, acoustics, word_prominence
     [pause] = [m for m in saved["measurements"] if m["name"] == "pause_spans"]
     assert pause["value"] == expected and pause["reason"] is None and pause["unit"] == "s"
